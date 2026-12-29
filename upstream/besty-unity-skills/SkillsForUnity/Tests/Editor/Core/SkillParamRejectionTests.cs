@@ -9,6 +9,7 @@ using NUnit.Framework;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace UnitySkills.Tests.Core
 {
@@ -126,7 +127,7 @@ namespace UnitySkills.Tests.Core
         /// The "verdict must lead" rule. .NET's own enum-parse failure text is "Requested value 'X' was
         /// not found.", and the router classifies undeclared errors by message pattern, so the not-found
         /// signature in that phrase would grab the classification first, sending the caller off to call
-        /// gameobject_find for an object that was never the problem. The message must start with "Invalid
+        /// gameobject:find for an object that was never the problem. The message must start with "Invalid
         /// value" for the semantic-category verdict to win instead.
         /// </summary>
         [Test]
@@ -257,9 +258,9 @@ namespace UnitySkills.Tests.Core
             long declaredMask = fields
                 .Aggregate(0L, (acc, f) => acc | Convert.ToInt64(f.GetRawConstantValue()));
 
-            Assume.That(liveMask, Is.Not.EqualTo(0L),
-                "Every StaticEditorFlags member is deprecated on this editor; the alias falls back to " +
-                "the full mask and there is nothing to distinguish.");
+            if (liveMask == 0L)
+                Assert.Ignore("Every StaticEditorFlags member is deprecated on this editor; the alias falls back to " +
+                    "the full mask and there is nothing to distinguish.");
             Assert.That(Convert.ToInt64(all), Is.EqualTo(liveMask),
                 $"'Everything' resolved to 0x{Convert.ToInt64(all):X} but the live members OR to " +
                 $"0x{liveMask:X} (all declared members OR to 0x{declaredMask:X}). Folding a deprecated " +
@@ -325,8 +326,8 @@ namespace UnitySkills.Tests.Core
                 float fovBefore = cam.fieldOfView;
                 var clearBefore = cam.clearFlags;
 
-                var response = JObject.Parse(SkillRouter.Execute("camera_set_properties",
-                    "{\"name\":\"__rej_cam__\",\"fieldOfView\":33,\"clearFlags\":\"NoSuchFlag\"}"));
+                var response = JObject.Parse(SkillRouter.Execute("camera",
+                    "{\"action\":\"configure\",\"name\":\"__rej_cam__\",\"fieldOfView\":33,\"clearFlags\":\"NoSuchFlag\"}"));
 
                 Assert.That(response["errorCode"]?.ToString(), Is.EqualTo("SEMANTIC_INVALID"),
                     $"Expected the bad clearFlags to fail the call: {response.ToString(Formatting.None)}");
@@ -353,8 +354,8 @@ namespace UnitySkills.Tests.Core
                 var cam = go.GetComponent<Camera>();
                 cam.clearFlags = CameraClearFlags.Skybox;
 
-                var response = JObject.Parse(SkillRouter.Execute("camera_set_properties",
-                    "{\"name\":\"__acc_cam__\",\"fieldOfView\":33,\"clearFlags\":\"Depth\"}"));
+                var response = JObject.Parse(SkillRouter.Execute("camera",
+                    "{\"action\":\"configure\",\"name\":\"__acc_cam__\",\"fieldOfView\":33,\"clearFlags\":\"Depth\"}"));
 
                 Assert.That(response["errorCode"], Is.Null, response.ToString(Formatting.None));
                 Assert.That(cam.clearFlags, Is.EqualTo(CameraClearFlags.Depth));
@@ -371,37 +372,65 @@ namespace UnitySkills.Tests.Core
         /// Create-category skills: rejection must happen before the GameObject is created, otherwise a bad
         /// value leaves behind a half-configured object for the caller to clean up.
         /// </summary>
-        [Test]
-        public void LightCreate_BadEnum_CreatesNoObject()
+        [TestCase("lightType", null)]
+        [TestCase("lightType", "")]
+        [TestCase("lightType", " \t ")]
+        [TestCase("lightType", "Sunshine")]
+        [TestCase("shadows", null)]
+        [TestCase("shadows", "")]
+        [TestCase("shadows", " \t ")]
+        [TestCase("shadows", "Sunshine")]
+        public void LightCreate_InvalidExplicitEnum_IsRejectedBeforeCreation(string parameter, string value)
         {
             const string probe = "__rej_light__";
-            var response = JObject.Parse(SkillRouter.Execute("light_create",
-                "{\"name\":\"" + probe + "\",\"lightType\":\"Sunshine\"}"));
+            var json = new JObject { ["action"] = "create", ["name"] = probe, [parameter] = value }.ToString(Formatting.None);
+            var scene = SceneManager.GetActiveScene();
+            var rootCountBefore = scene.rootCount;
+            try
+            {
+                var plan = JObject.Parse(SkillRouter.Plan("light", json));
+                var rootCountAfterPlan = scene.rootCount;
+                var response = JObject.Parse(SkillRouter.Execute("light", json));
 
-            Assert.That(response["errorCode"]?.ToString(), Is.EqualTo("SEMANTIC_INVALID"),
-                response.ToString(Formatting.None));
-
-            GameObjectFinder.InvalidateCache();
-            Assert.That(GameObject.Find(probe), Is.Null,
-                "A rejected light_create must not leave a half-configured GameObject in the scene.");
+                Assert.That(rootCountAfterPlan, Is.EqualTo(rootCountBefore), "Planning must not create a GameObject.");
+                Assert.That(scene.rootCount, Is.EqualTo(rootCountBefore), "Invalid input must not create a GameObject.");
+                Assert.That(plan.Value<bool?>("valid"), Is.False, plan.ToString(Formatting.None));
+                Assert.That(plan["validation"]?["semanticErrors"]?.FirstOrDefault()?.Value<string>("parameter"),
+                    Is.EqualTo(parameter));
+                Assert.That(response.Value<string>("errorCode"), Is.EqualTo("SEMANTIC_INVALID"),
+                    response.ToString(Formatting.None));
+            }
+            finally
+            {
+                foreach (var root in scene.GetRootGameObjects().Where(root => root.name == probe))
+                    UnityEngine.Object.DestroyImmediate(root);
+                GameObjectFinder.InvalidateCache();
+            }
         }
 
-        [Test]
-        public void LightCreate_ValidEnum_CreatesTheLight()
+        [TestCase("{\"name\":\"__acc_light__\"}", LightType.Point, LightShadows.Soft)]
+        [TestCase("{\"name\":\"__acc_light__\",\"lightType\":\"Spot\",\"shadows\":\"Hard\"}", LightType.Spot, LightShadows.Hard)]
+        [TestCase("{\"items\":[{\"name\":\"__acc_light__\",\"lightType\":null,\"shadows\":\" \"}]}", LightType.Point, LightShadows.Soft)]
+        public void LightCreate_ValidInput_CreatesTheLight(string createArgs, LightType expectedType, LightShadows expectedShadows)
         {
             const string probe = "__acc_light__";
             try
             {
-                var response = JObject.Parse(SkillRouter.Execute("light_create",
-                    "{\"name\":\"" + probe + "\",\"lightType\":\"Spot\",\"shadows\":\"Hard\"}"));
+                var args = JObject.Parse(createArgs);
+                args["action"] = "create";
+                var json = args.ToString(Formatting.None);
+                var plan = JObject.Parse(SkillRouter.Plan("light", json));
+                Assert.That(plan.Value<bool?>("valid"), Is.True, plan.ToString(Formatting.None));
 
+                var response = JObject.Parse(SkillRouter.Execute("light", json));
                 Assert.That(response["errorCode"], Is.Null, response.ToString(Formatting.None));
                 GameObjectFinder.InvalidateCache();
 
                 var created = GameObject.Find(probe);
                 Assert.That(created, Is.Not.Null);
-                Assert.That(created.GetComponent<Light>().type, Is.EqualTo(LightType.Spot));
-                Assert.That(created.GetComponent<Light>().shadows, Is.EqualTo(LightShadows.Hard));
+                var light = created.GetComponent<Light>();
+                Assert.That(light.type, Is.EqualTo(expectedType));
+                Assert.That(light.shadows, Is.EqualTo(expectedShadows));
             }
             finally
             {
@@ -424,8 +453,8 @@ namespace UnitySkills.Tests.Core
                 GameObjectFinder.InvalidateCache();
                 GameObjectUtility.SetStaticEditorFlags(go, 0);
 
-                var response = JObject.Parse(SkillRouter.Execute("optimize_set_static_flags",
-                    "{\"name\":\"__flags_probe__\",\"flags\":\"Everything\"}"));
+                var response = JObject.Parse(SkillRouter.Execute("project_optimize",
+                    "{\"action\":\"set_static_flags\",\"name\":\"__flags_probe__\",\"flags\":\"Everything\"}"));
 
                 Assert.That(response["errorCode"], Is.Null, response.ToString(Formatting.None));
                 Assert.That((int)GameObjectUtility.GetStaticEditorFlags(go), Is.Not.EqualTo(0),
@@ -448,8 +477,8 @@ namespace UnitySkills.Tests.Core
                 GameObjectUtility.SetStaticEditorFlags(go, StaticEditorFlags.BatchingStatic);
                 var before = GameObjectUtility.GetStaticEditorFlags(go);
 
-                var response = JObject.Parse(SkillRouter.Execute("optimize_set_static_flags",
-                    "{\"name\":\"__flags_reject__\",\"flags\":\"BatchingStatic,NoSuchFlag\"}"));
+                var response = JObject.Parse(SkillRouter.Execute("project_optimize",
+                    "{\"action\":\"set_static_flags\",\"name\":\"__flags_reject__\",\"flags\":\"BatchingStatic,NoSuchFlag\"}"));
 
                 Assert.That(response["errorCode"]?.ToString(), Is.EqualTo("SEMANTIC_INVALID"),
                     response.ToString(Formatting.None));
@@ -564,7 +593,7 @@ namespace UnitySkills.Tests.Core
                 "No colon means no members — let it fail as a comma form rather than an empty object.");
         }
 
-        // ---------- component_set_property: value as a JSON object form ----------
+        // ---------- component:set: value as a JSON object form ----------
 
         [Test]
         public void ComponentSetProperty_AcceptsVectorJsonObjectForm()
@@ -574,8 +603,8 @@ namespace UnitySkills.Tests.Core
             {
                 GameObjectFinder.InvalidateCache();
 
-                var response = JObject.Parse(SkillRouter.Execute("component_set_property",
-                    "{\"name\":\"__prop_vec__\",\"componentType\":\"Transform\"," +
+                var response = JObject.Parse(SkillRouter.Execute("component",
+                    "{\"action\":\"set\",\"name\":\"__prop_vec__\",\"componentType\":\"Transform\"," +
                     "\"propertyName\":\"localPosition\",\"value\":\"{\\\"x\\\":1.5,\\\"y\\\":2.5,\\\"z\\\":-3.5}\"}"));
 
                 Assert.That(response["errorCode"], Is.Null,
@@ -598,8 +627,8 @@ namespace UnitySkills.Tests.Core
             {
                 GameObjectFinder.InvalidateCache();
 
-                var response = JObject.Parse(SkillRouter.Execute("component_set_property",
-                    "{\"name\":\"__prop_csv__\",\"componentType\":\"Transform\"," +
+                var response = JObject.Parse(SkillRouter.Execute("component",
+                    "{\"action\":\"set\",\"name\":\"__prop_csv__\",\"componentType\":\"Transform\"," +
                     "\"propertyName\":\"localPosition\",\"value\":\"1.5,2.5,-3.5\"}"));
 
                 Assert.That(response["errorCode"], Is.Null, response.ToString(Formatting.None));
@@ -625,14 +654,14 @@ namespace UnitySkills.Tests.Core
             {
                 GameObjectFinder.InvalidateCache();
 
-                var withAlpha = JObject.Parse(SkillRouter.Execute("component_set_property",
-                    "{\"name\":\"__prop_col__\",\"componentType\":\"Light\",\"propertyName\":\"color\"," +
+                var withAlpha = JObject.Parse(SkillRouter.Execute("component",
+                    "{\"action\":\"set\",\"name\":\"__prop_col__\",\"componentType\":\"Light\",\"propertyName\":\"color\"," +
                     "\"value\":\"{\\\"r\\\":1,\\\"g\\\":0,\\\"b\\\":0,\\\"a\\\":0.25}\"}"));
                 Assert.That(withAlpha["errorCode"], Is.Null, withAlpha.ToString(Formatting.None));
                 Assert.That(go.GetComponent<Light>().color.a, Is.EqualTo(0.25f).Within(0.001f));
 
-                var withoutAlpha = JObject.Parse(SkillRouter.Execute("component_set_property",
-                    "{\"name\":\"__prop_col__\",\"componentType\":\"Light\",\"propertyName\":\"color\"," +
+                var withoutAlpha = JObject.Parse(SkillRouter.Execute("component",
+                    "{\"action\":\"set\",\"name\":\"__prop_col__\",\"componentType\":\"Light\",\"propertyName\":\"color\"," +
                     "\"value\":\"{\\\"r\\\":0,\\\"g\\\":1,\\\"b\\\":0}\"}"));
                 Assert.That(withoutAlpha["errorCode"], Is.Null, withoutAlpha.ToString(Formatting.None));
                 Assert.That(go.GetComponent<Light>().color.a, Is.EqualTo(1f).Within(0.001f),
@@ -658,8 +687,8 @@ namespace UnitySkills.Tests.Core
             {
                 GameObjectFinder.InvalidateCache();
 
-                var first = JObject.Parse(SkillRouter.Execute("component_set_property",
-                    "{\"name\":\"__prop_round__\",\"componentType\":\"Transform\"," +
+                var first = JObject.Parse(SkillRouter.Execute("component",
+                    "{\"action\":\"set\",\"name\":\"__prop_round__\",\"componentType\":\"Transform\"," +
                     "\"propertyName\":\"localPosition\",\"value\":\"0.192156866,0.1,-0.3333333\"}"));
                 Assert.That(first["errorCode"], Is.Null, first.ToString(Formatting.None));
 
@@ -672,8 +701,8 @@ namespace UnitySkills.Tests.Core
 
                 // The echo carries parentheses — that's the documented display form, and the parser
                 // accepting it fed back in is the entire point of the round-trip guarantee.
-                var replay = JObject.Parse(SkillRouter.Execute("component_set_property",
-                    "{\"name\":\"__prop_round__\",\"componentType\":\"Transform\"," +
+                var replay = JObject.Parse(SkillRouter.Execute("component",
+                    "{\"action\":\"set\",\"name\":\"__prop_round__\",\"componentType\":\"Transform\"," +
                     "\"propertyName\":\"localPosition\",\"value\":" + JsonConvert.ToString(echo) + "}"));
                 Assert.That(replay["errorCode"], Is.Null,
                     $"valueSet echo '{echo}' was not accepted back as input: {replay.ToString(Formatting.None)}");
@@ -697,8 +726,8 @@ namespace UnitySkills.Tests.Core
                 GameObjectFinder.InvalidateCache();
                 var before = go.transform.localPosition;
 
-                var response = JObject.Parse(SkillRouter.Execute("component_set_property",
-                    "{\"name\":\"__prop_bad__\",\"componentType\":\"Transform\"," +
+                var response = JObject.Parse(SkillRouter.Execute("component",
+                    "{\"action\":\"set\",\"name\":\"__prop_bad__\",\"componentType\":\"Transform\"," +
                     "\"propertyName\":\"localPosition\",\"value\":\"{\\\"x\\\":oops}\"}"));
 
                 Assert.That(response["errorCode"], Is.Not.Null,

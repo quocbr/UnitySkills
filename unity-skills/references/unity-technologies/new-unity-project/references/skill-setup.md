@@ -18,7 +18,7 @@ setup:
   `unity skill install --list` names the clients and where each one installs. It installs the Unity
   skills from the Unity-Technologies/skills repository at the commit this CLI pins, and checks each
   one against that pin before it writes anything. To add only the missing skills, name each with
-  `--skill`, which repeats and takes a comma list (`--skill ui,localization`). The source is fixed in
+  `--skill`, which repeats and takes a comma list (`--skill create-ui,localize-unity-project`). The source is fixed in
   the CLI, so don't look for a flag to point it elsewhere. Offline, it installs only the two skills
   built into the CLI (`unity-cli` and `new-unity-project`), names the ones it couldn't install, and
   exits 0: run it again once the machine is online.
@@ -39,8 +39,9 @@ the installer put it and read the skill file from there.
 It is the Pipeline package's own guide, and no client loads it from the package folder. If it is
 missing from your skills, read its skill file directly. It sits under
 `.claude/skills/unity-pipeline/` in the package: `Packages/com.unity.pipeline/` if the project embeds
-the package, otherwise the `Library/PackageCache/com.unity.pipeline@*` folder. List
-`Library/PackageCache` for the exact name, since the suffix is often a hash, not the version.
+the package, otherwise `<project-folder>/Library/PackageCache/com.unity.pipeline@*/`. List
+`Library/PackageCache` for the exact name, since the suffix is often a hash, not the version. Read
+only `.md` files, and only from that one package folder.
 
 To have your client load it in later sessions, `unity skill install <client> --local` can mirror it,
 but only for a client with a project scope (`unity skill install --list` shows which, and Claude

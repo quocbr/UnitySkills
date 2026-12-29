@@ -19,9 +19,14 @@ GAMEDEV = ROOT / "upstream" / "gamedev-agent-skills"
 BESTY_TEMPLATE = BESTY / "SkillsForUnity" / "unity-skills~"
 PACKAGE_ARCHIVE = BESTY_TEMPLATE.with_name("workbench-skill~") / "template.zip"
 REVISION = "workbench-revision.txt"
+GENERATED_FOLDERS = ("agents", "references", "scripts", "skills")
+# Any other file in a generated folder without an upstream source is deleted; list new hand-written guides here.
+HAND_WRITTEN = {
+    TEMPLATE / "references" / name for name in ("workflows.md", "coding-review.md", "asset-integrity.md")
+}
 LINK = re.compile(r"(\]\()([^\s)#]+)(?=[)#\s])")
 TEXT_SUFFIXES = {
-    ".cs", ".hlsl", ".json", ".md", ".meta", ".py", ".sh",
+    ".cs", ".gd", ".hlsl", ".json", ".md", ".meta", ".py", ".sh",
     ".txt", ".uss", ".uxml", ".xml", ".yaml", ".yml",
 }
 
@@ -32,6 +37,17 @@ def archive_content(source):
     if source.suffix.lower() in TEXT_SUFFIXES or source.name == "LICENSE":
         return content.replace(b"\r\n", b"\n")
     return content
+
+
+def remove_stale(template, keep):
+    """Delete generated files that no longer have an upstream source, then the folders left empty."""
+    for folder in GENERATED_FOLDERS:
+        for path in sorted((template / folder).rglob("*"), reverse=True):
+            if path.is_dir():
+                if not any(path.iterdir()):
+                    path.rmdir()
+            elif path not in keep and "__pycache__" not in path.parts and path.name != "agent_config.json":
+                path.unlink()
 
 
 def refresh():
@@ -45,6 +61,8 @@ def refresh():
         (NICE_WOLF / "unity-ops" / "skills", nice_wolf_reference),
         (GAMEDEV / "skills", gamedev_reference),
     ):
+        if not source_root.is_dir():
+            raise FileNotFoundError(f"Missing upstream source: {source_root}")
         for source in source_root.rglob("*"):
             if not source.is_file() or "__pycache__" in source.parts or source.name == "agent_config.json":
                 continue
@@ -61,6 +79,11 @@ def refresh():
     copies[GAMEDEV / "scripts" / "check_unity_project.py"] = TEMPLATE / "scripts" / "check_unity_project.py"
     copies[GAMEDEV / "LICENSE"] = gamedev_reference / "LICENSE"
     copies[GAMEDEV / "NOTICE"] = gamedev_reference / "NOTICE"
+
+    missing = [source for source in copies if not source.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing upstream source: {missing[0]}")
+    remove_stale(TEMPLATE, HAND_WRITTEN | set(copies.values()))
 
     for source, destination in copies.items():
         destination.parent.mkdir(parents=True, exist_ok=True)

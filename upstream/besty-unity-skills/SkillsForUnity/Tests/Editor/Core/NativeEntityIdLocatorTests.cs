@@ -12,7 +12,7 @@ namespace UnitySkills.Tests.Core
     /// Built-in skills declare entityId themselves, so an id reaches exactly the object it names on every Unity version.
     /// Same-name siblings share a name and a path, and only the id tells them apart; the router's synthetic entityId had to
     /// refuse them on Unity 6000.4+, where there is no legacy instanceId to forward. Each case acts on the second of two
-    /// same-name objects and checks that the first stayed as it was. Secondary locators (component_copy's source and
+    /// same-name objects and checks that the first stayed as it was. Secondary locators (component:copy source and
     /// target, a reference member, a UI parent) and batch items take their own ids the same way.
     /// </summary>
     [TestFixture]
@@ -58,7 +58,7 @@ namespace UnitySkills.Tests.Core
         {
             var (first, second) = CreateTwins();
 
-            AssertSuccess(Execute("component_add", new JObject { ["entityId"] = Id(second), ["componentType"] = "BoxCollider" }));
+            AssertSuccess(Execute("component", new JObject { ["action"] = "add", ["entityId"] = Id(second), ["componentType"] = "BoxCollider" }));
 
             Assert.That(second.GetComponent<BoxCollider>(), Is.Not.Null);
             Assert.That(first.GetComponent<BoxCollider>(), Is.Null);
@@ -71,7 +71,7 @@ namespace UnitySkills.Tests.Core
             first.AddComponent<Light>();
             second.AddComponent<Light>();
 
-            AssertSuccess(Execute("light_set_enabled", new JObject { ["entityId"] = Id(second), ["enabled"] = false }));
+            AssertSuccess(Execute("light", new JObject { ["action"] = "toggle", ["entityId"] = Id(second), ["enabled"] = false }));
 
             Assert.That(second.GetComponent<Light>().enabled, Is.False);
             Assert.That(first.GetComponent<Light>().enabled, Is.True);
@@ -84,7 +84,7 @@ namespace UnitySkills.Tests.Core
             first.AddComponent<Camera>().fieldOfView = 40f;
             second.AddComponent<Camera>().fieldOfView = 70f;
 
-            var response = Execute("camera_get_properties", new JObject { ["entityId"] = Id(second) });
+            var response = Execute("camera", new JObject { ["action"] = "get_info", ["entityId"] = Id(second) });
 
             AssertSuccess(response);
             Assert.That(response["result"]?["fieldOfView"]?.Value<float>(), Is.EqualTo(70f));
@@ -99,7 +99,7 @@ namespace UnitySkills.Tests.Core
             GameObjectFinder.InvalidateCache();
             var firstSize = first.GetComponent<RectTransform>().sizeDelta;
 
-            AssertSuccess(Execute("ui_set_rect", new JObject { ["entityId"] = Id(second), ["width"] = 123 }));
+            AssertSuccess(Execute("ui", new JObject { ["action"] = "set_layout", ["entityId"] = Id(second), ["width"] = 123 }));
 
             Assert.That(second.GetComponent<RectTransform>().sizeDelta.x, Is.EqualTo(123f));
             Assert.That(first.GetComponent<RectTransform>().sizeDelta, Is.EqualTo(firstSize));
@@ -118,8 +118,8 @@ namespace UnitySkills.Tests.Core
                 second.AddComponent<Terrain>().terrainData = large;
                 GameObjectFinder.InvalidateCache();
 
-                var byId = Execute("terrain_get_info", new JObject { ["entityId"] = Id(second) });
-                var byPath = Execute("terrain_get_info", new JObject { ["path"] = "A/Ground" });
+                var byId = Execute("terrain", new JObject { ["action"] = "get_info", ["entityId"] = Id(second) });
+                var byPath = Execute("terrain", new JObject { ["action"] = "get_info", ["path"] = "A/Ground" });
 
                 AssertSuccess(byId);
                 Assert.That(byId["result"]?["size"]?["width"]?.Value<float>(), Is.EqualTo(20f));
@@ -142,8 +142,9 @@ namespace UnitySkills.Tests.Core
             source.AddComponent<BoxCollider>().size = new Vector3(2f, 3f, 4f);
             var (first, second) = CreateTwins();
 
-            AssertSuccess(Execute("component_copy", new JObject
+            AssertSuccess(Execute("component", new JObject
             {
+                ["action"] = "copy",
                 ["sourceEntityId"] = Id(source), ["targetEntityId"] = Id(second), ["componentType"] = "BoxCollider"
             }));
 
@@ -160,8 +161,9 @@ namespace UnitySkills.Tests.Core
             first.AddComponent<Rigidbody>();
             var wanted = second.AddComponent<Rigidbody>();
 
-            AssertSuccess(Execute("component_set_property", new JObject
+            AssertSuccess(Execute("component", new JObject
             {
+                ["action"] = "set",
                 ["name"] = "Holder", ["componentType"] = "HingeJoint", ["propertyName"] = "connectedBody",
                 ["referenceName"] = "Twin", ["referenceEntityId"] = Id(second)
             }));
@@ -174,8 +176,9 @@ namespace UnitySkills.Tests.Core
         {
             var (first, second) = CreateTwins();
 
-            var response = Execute("component_add_batch", new JObject
+            var response = Execute("component", new JObject
             {
+                ["action"] = "add",
                 ["items"] = new JArray { new JObject { ["entityId"] = Id(second), ["componentType"] = "SphereCollider" } }
             });
 
@@ -191,8 +194,9 @@ namespace UnitySkills.Tests.Core
             var survivor = Create("Crate");
             var staleId = StaleId();
 
-            var response = Execute("component_add_batch", new JObject
+            var response = Execute("component", new JObject
             {
+                ["action"] = "add",
                 ["items"] = new JArray { new JObject { ["entityId"] = staleId, ["name"] = "Crate", ["componentType"] = "SphereCollider" } }
             });
 
@@ -209,7 +213,7 @@ namespace UnitySkills.Tests.Core
             second.AddComponent<Canvas>();
             GameObjectFinder.InvalidateCache();
 
-            AssertSuccess(Execute("ui_create_panel", new JObject { ["name"] = "PanelProbe", ["parent"] = "Menu", ["parentEntityId"] = Id(second) }));
+            AssertSuccess(Execute("ui", new JObject { ["action"] = "create", ["type"] = "panel", ["name"] = "PanelProbe", ["parent"] = "Menu", ["parentEntityId"] = Id(second) }));
 
             Assert.That(second.transform.Find("PanelProbe"), Is.Not.Null);
             Assert.That(first.transform.Find("PanelProbe"), Is.Null);
@@ -222,7 +226,7 @@ namespace UnitySkills.Tests.Core
             canvas.AddComponent<Canvas>();
             var staleId = StaleId();
 
-            var response = Execute("ui_create_panel", new JObject { ["name"] = "PanelProbe", ["parentEntityId"] = staleId });
+            var response = Execute("ui", new JObject { ["action"] = "create", ["type"] = "panel", ["name"] = "PanelProbe", ["parentEntityId"] = staleId });
 
             Assert.That(response["status"]?.ToString(), Is.EqualTo("error"), response.ToString(Formatting.None));
             Assert.That(canvas.transform.childCount, Is.EqualTo(0), "A stale parent id must not fall back to the first Canvas.");
@@ -236,8 +240,9 @@ namespace UnitySkills.Tests.Core
             var secondProbe = second.AddComponent<EventProbe>();
             var receiver = Create("Receiver").AddComponent<EventProbe>();
 
-            AssertSuccess(Execute("event_add_listener", new JObject
+            AssertSuccess(Execute("unity_event", new JObject
             {
+                ["action"] = "add",
                 ["entityId"] = Id(second), ["componentName"] = nameof(EventProbe), ["eventName"] = nameof(EventProbe.onFire),
                 ["targetEntityId"] = Id(receiver), ["targetComponentName"] = nameof(EventProbe), ["methodName"] = nameof(EventProbe.Ping)
             }));
@@ -253,7 +258,7 @@ namespace UnitySkills.Tests.Core
             var firstDocument = first.AddComponent<UnityEngine.UIElements.UIDocument>();
             var secondDocument = second.AddComponent<UnityEngine.UIElements.UIDocument>();
 
-            AssertSuccess(Execute("uitk_set_document", new JObject { ["entityId"] = Id(second), ["sortOrder"] = 7 }));
+            AssertSuccess(Execute("uitoolkit_document", new JObject { ["action"] = "configure", ["entityId"] = Id(second), ["sortOrder"] = 7 }));
 
             Assert.That(secondDocument.sortingOrder, Is.EqualTo(7f));
             Assert.That(firstDocument.sortingOrder, Is.EqualTo(0f));
@@ -264,7 +269,7 @@ namespace UnitySkills.Tests.Core
         {
             var (first, second) = CreateTwins();
 
-            AssertSuccess(Execute("uitk_create_document", new JObject { ["name"] = "DocumentProbe", ["parentEntityId"] = Id(second) }));
+            AssertSuccess(Execute("uitoolkit_document", new JObject { ["action"] = "create", ["name"] = "DocumentProbe", ["parentEntityId"] = Id(second) }));
 
             Assert.That(second.transform.Find("DocumentProbe"), Is.Not.Null);
             Assert.That(first.transform.Find("DocumentProbe"), Is.Null);
@@ -277,7 +282,7 @@ namespace UnitySkills.Tests.Core
             Create("Solo", Create("A"));
             GameObjectFinder.InvalidateCache();
 
-            var response = Execute("component_list", new JObject { ["entityId"] = Id(target), ["name"] = "Solo", ["path"] = "A/Solo" });
+            var response = Execute("component", new JObject { ["action"] = "list", ["entityId"] = Id(target), ["name"] = "Solo", ["path"] = "A/Solo" });
 
             AssertSuccess(response);
             Assert.That(response["result"]?["entityId"]?.ToString(), Is.EqualTo(Id(target)));
@@ -287,12 +292,12 @@ namespace UnitySkills.Tests.Core
         [Test]
         public void NativeEntityId_LooksLikeTheSyntheticOneInTheSchema()
         {
-            var schema = JObject.Parse(SkillRouter.GetFilteredSchema("?names=component_add"));
+            var schema = JObject.Parse(SkillRouter.GetFilteredSchema("?names=component"));
             var entry = ((JArray)schema["skills"]).Single()["parameters"].Single(parameter => parameter["name"]?.ToString() == "entityId");
 
             Assert.That(entry["type"]?.ToString(), Is.EqualTo("string"));
             Assert.That(entry["required"]?.Value<bool>(), Is.False);
-            Assert.That(entry["description"], Is.Null);
+            Assert.That(entry["description"]?.ToString(), Does.Contain("entityId"));
         }
 
         private static (GameObject first, GameObject second) CreateTwins()

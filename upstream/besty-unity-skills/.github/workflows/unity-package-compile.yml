@@ -16,9 +16,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
 
@@ -37,9 +37,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
 
@@ -49,14 +49,34 @@ jobs:
       - name: Check SKILL.md frontmatter
         run: python3 .github/scripts/check_skill_frontmatter.py .
 
+      - name: Check Claude and .agents project skill mirrors
+        run: python3 .github/scripts/sync_project_skills.py .
+
+  skill-inventory-check:
+    name: Skill Inventory & Doc Consistency
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+
+      - name: Install dependencies
+        run: pip install pyyaml
+
+      - name: Audit skill inventory and module doc consistency
+        run: python3 .github/scripts/skill_inventory.py .
+
   meta-guid-check:
     name: .meta Pairing & GUID Uniqueness
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
 
@@ -68,14 +88,31 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
 
       - name: Check locale JSONs, key parity, and C# references
         run: python3 .github/scripts/check_locales.py .
+
+  architecture-check:
+    name: Code Architecture Ratchet & Graph Freshness
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+
+      - name: Check C# architecture size ratchet and dependency boundaries
+        run: python3 .github/scripts/check_code_architecture.py .
+
+      - name: Check code graph artifacts are up to date
+        run: python3 .github/scripts/build_code_graph.py . --check
 
   python-tests:
     name: Python Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
@@ -92,10 +129,18 @@ jobs:
           # 3.12 inlines comprehensions (PEP 709): a name a comprehension shadows behaves differently there.
           - '3.12'
           - '3.x'
+        exclude:
+          # ubuntu-latest migrated to Ubuntu 26.04, which actions/python-versions does not build Python 3.9 for;
+          # pin the Linux 3.9 leg to ubuntu-24.04 so the Python 3.9+ POSIX contract stays tested.
+          - os: ubuntu-latest
+            python-version: '3.9'
+        include:
+          - os: ubuntu-24.04
+            python-version: '3.9'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -120,12 +165,15 @@ jobs:
     needs:
       - project-version-check
       - skill-frontmatter-check
+      - skill-inventory-check
       - meta-guid-check
       - locale-check
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      # Cap concurrent Unity containers to reduce license-activation contention and API bursts.
+      max-parallel: 3
       matrix:
         include:
           - unityVersion: 2022.3.62f1
@@ -142,7 +190,7 @@ jobs:
             uguiVersion: 2.5.0
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           lfs: true
 
@@ -169,7 +217,7 @@ jobs:
           cat TempUnityProject/Packages/manifest.json
 
       - name: Cache Unity Library
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: TempUnityProject/Library
           key: Library-${{ runner.os }}-${{ matrix.unityVersion }}-${{ hashFiles('TempUnityProject/Packages/manifest.json') }}
@@ -186,12 +234,14 @@ jobs:
           packageMode: false
           projectPath: TempUnityProject
           unityVersion: ${{ matrix.unityVersion }}
+          cliVersion: v0.1.76
           testMode: EditMode
+          # Omit coverageEnabled: false because game-ci CLI v0.1.76 rejects --no-coverageEnabled.
           artifactsPath: artifacts/${{ matrix.unityVersion }}
           githubToken: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.tests.outputs.artifactsPath != ''
         with:
           name: unity-test-results-${{ matrix.unityVersion }}
           path: ${{ steps.tests.outputs.artifactsPath }}
@@ -201,13 +251,16 @@ jobs:
     needs:
       - project-version-check
       - skill-frontmatter-check
+      - skill-inventory-check
       - meta-guid-check
+      - locale-check
+      - python-tests
       - editmode
     runs-on: ubuntu-latest
     if: always()
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: test-results
 
@@ -337,6 +390,8 @@ jobs:
           VERSION_RESULT: ${{ needs.project-version-check.result }}
           FRONTMATTER_RESULT: ${{ needs.skill-frontmatter-check.result }}
           META_RESULT: ${{ needs.meta-guid-check.result }}
+          LOCALE_RESULT: ${{ needs.locale-check.result }}
+          PYTHON_RESULT: ${{ needs.python-tests.result }}
           EDITMODE_RESULT: ${{ needs.editmode.result }}
         shell: bash
         run: |
@@ -346,6 +401,8 @@ jobs:
             "project-version-check=${VERSION_RESULT}" \
             "skill-frontmatter-check=${FRONTMATTER_RESULT}" \
             "meta-guid-check=${META_RESULT}" \
+            "locale-check=${LOCALE_RESULT}" \
+            "python-tests=${PYTHON_RESULT}" \
             "editmode=${EDITMODE_RESULT}"; do
             name="${entry%%=*}"
             result="${entry#*=}"

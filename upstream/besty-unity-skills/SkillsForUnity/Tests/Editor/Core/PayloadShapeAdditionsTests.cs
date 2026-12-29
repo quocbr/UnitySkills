@@ -86,7 +86,7 @@ namespace UnitySkills.Tests.Core
         {
             var jobId = CreateCompletedJobWithResult();
 
-            var payload = Payload("job_status", "{\"jobId\":\"" + jobId + "\"}");
+            var payload = Payload("job", "{\"action\":\"status\",\"jobId\":\"" + jobId + "\"}");
 
             Assert.That(payload["resultAvailable"]?.Value<bool>(), Is.True,
                 "The job has a result payload; a caller must be able to learn that without receiving it.");
@@ -106,7 +106,7 @@ namespace UnitySkills.Tests.Core
         {
             var jobId = CreateCompletedJobWithResult();
 
-            var payload = Payload("job_status", "{\"jobId\":\"" + jobId + "\",\"includeDetails\":true}");
+            var payload = Payload("job", "{\"action\":\"status\",\"jobId\":\"" + jobId + "\",\"includeDetails\":true}");
 
             Assert.That(payload["details"]?.Type, Is.EqualTo(JTokenType.Object),
                 "includeDetails=true is the documented escape hatch back to the pre-2.7 shape.");
@@ -123,7 +123,7 @@ namespace UnitySkills.Tests.Core
             // The negative case is what makes resultAvailable meaningful -- an always-true impl would also pass the assertion above.
             var jobId = CreateJob("running", withResult: false);
 
-            var payload = Payload("job_status", "{\"jobId\":\"" + jobId + "\"}");
+            var payload = Payload("job", "{\"action\":\"status\",\"jobId\":\"" + jobId + "\"}");
 
             Assert.That(payload["resultAvailable"]?.Value<bool>(), Is.False);
             Assert.That(payload["details"]?.Type ?? JTokenType.Null, Is.EqualTo(JTokenType.Null));
@@ -136,19 +136,19 @@ namespace UnitySkills.Tests.Core
             // job_wait then switches to job_status shouldn't be forced to relearn the response shape.
             var jobId = CreateCompletedJobWithResult();
 
-            var withheld = Payload("job_wait", "{\"jobId\":\"" + jobId + "\",\"timeoutMs\":100}");
+            var withheld = Payload("job", "{\"action\":\"wait\",\"jobId\":\"" + jobId + "\",\"timeoutMs\":100}");
             Assert.That(withheld["resultAvailable"]?.Value<bool>(), Is.True);
             Assert.That(withheld["resultHint"]?.ToString(), Is.Not.Null.And.Not.Empty);
             Assert.That(withheld.Property("details"), Is.Not.Null);
             Assert.That(withheld["details"].Type, Is.EqualTo(JTokenType.Null));
 
-            var inlined = Payload("job_wait",
-                "{\"jobId\":\"" + jobId + "\",\"timeoutMs\":100,\"includeDetails\":true}");
+            var inlined = Payload("job",
+                "{\"action\":\"wait\",\"jobId\":\"" + jobId + "\",\"timeoutMs\":100,\"includeDetails\":true}");
             Assert.That(inlined["details"]?.Type, Is.EqualTo(JTokenType.Object));
         }
 
         /// <summary>
-        /// A test job's hint must name <c>test_get_result</c> specifically. The generic fallback hint
+        /// A test job's hint must name <c>test:result</c> specifically. The generic fallback hint
         /// ("call again with includeDetails=true") isn't wrong, just wasteful, and actively bad advice
         /// for test runs: the dedicated skill returns parsed totals and failure detail, not a raw blob.
         /// </summary>
@@ -157,9 +157,9 @@ namespace UnitySkills.Tests.Core
         {
             var jobId = CreateJob("completed", withResult: true, kind: "test");
 
-            var payload = Payload("job_status", "{\"jobId\":\"" + jobId + "\"}");
+            var payload = Payload("job", "{\"action\":\"status\",\"jobId\":\"" + jobId + "\"}");
 
-            Assert.That(payload["resultHint"]?.ToString(), Does.Contain("test_get_result"),
+            Assert.That(payload["resultHint"]?.ToString(), Does.Contain("test:result"),
                 $"A test job should be pointed at its own result skill: {payload["resultHint"]}");
         }
 
@@ -176,8 +176,8 @@ namespace UnitySkills.Tests.Core
         {
             var jobId = CreateDiscoveryJob(testCount: 5, testMode: "PlayMode");
 
-            var payload = Payload("test_discover_get_result",
-                "{\"jobId\":\"" + jobId + "\",\"limit\":2}");
+            var payload = Payload("test",
+                "{\"action\":\"discovery_result\",\"jobId\":\"" + jobId + "\",\"limit\":2}");
 
             Assert.That(payload["count"]?.Value<int>(), Is.EqualTo(5),
                 "count keeps its v1 meaning here: the pre-truncation total.");
@@ -194,8 +194,8 @@ namespace UnitySkills.Tests.Core
         {
             var jobId = CreateDiscoveryJob(testCount: 3, testMode: "PlayMode");
 
-            var payload = Payload("test_discover_get_result",
-                "{\"jobId\":\"" + jobId + "\",\"limit\":100}");
+            var payload = Payload("test",
+                "{\"action\":\"discovery_result\",\"jobId\":\"" + jobId + "\",\"limit\":100}");
 
             Assert.That(payload["count"]?.Value<int>(), Is.EqualTo(3));
             Assert.That(payload["returned"]?.Value<int>(), Is.EqualTo(3));
@@ -209,8 +209,8 @@ namespace UnitySkills.Tests.Core
             // The property that lets `count` serve as a "total": it must not move when the caller changes how much it asks for.
             var jobId = CreateDiscoveryJob(testCount: 6, testMode: "PlayMode");
 
-            var narrow = Payload("test_discover_get_result", "{\"jobId\":\"" + jobId + "\",\"limit\":1}");
-            var wide = Payload("test_discover_get_result", "{\"jobId\":\"" + jobId + "\",\"limit\":50}");
+            var narrow = Payload("test", "{\"action\":\"discovery_result\",\"jobId\":\"" + jobId + "\",\"limit\":1}");
+            var wide = Payload("test", "{\"action\":\"discovery_result\",\"jobId\":\"" + jobId + "\",\"limit\":50}");
 
             Assert.That(narrow["count"]?.Value<int>(), Is.EqualTo(wide["count"]?.Value<int>()),
                 "count is the discovered total, so limit must not change it.");
@@ -223,12 +223,12 @@ namespace UnitySkills.Tests.Core
         {
             var jobId = CreateDiscoveryJob(testCount: 5, testMode: "PlayMode");
 
-            var payload = Payload("test_list", "{\"testMode\":\"PlayMode\",\"limit\":2}");
+            var payload = Payload("test", "{\"action\":\"list\",\"testMode\":\"PlayMode\",\"limit\":2}");
 
             // If a completed PlayMode discovery job produced elsewhere with a newer timestamp exists,
             // it would win the lookup and this test would read someone else's data. Skip in that case rather than asserting on it.
-            Assume.That(payload["total"]?.Value<int>(), Is.EqualTo(5),
-                $"A different PlayMode discovery job won the lookup (job {jobId} not selected).");
+            if (payload["total"]?.Value<int>() != 5)
+                Assert.Ignore($"A different PlayMode discovery job won the lookup (job {jobId} not selected).");
 
             Assert.That(payload["count"]?.Value<int>(), Is.EqualTo(2),
                 "count keeps its v1 meaning here: the number returned.");
@@ -241,10 +241,10 @@ namespace UnitySkills.Tests.Core
         {
             var jobId = CreateDiscoveryJob(testCount: 4, testMode: "PlayMode");
 
-            var payload = Payload("test_list", "{\"testMode\":\"PlayMode\",\"limit\":100}");
+            var payload = Payload("test", "{\"action\":\"list\",\"testMode\":\"PlayMode\",\"limit\":100}");
 
-            Assume.That(payload["total"]?.Value<int>(), Is.EqualTo(4),
-                $"A different PlayMode discovery job won the lookup (job {jobId} not selected).");
+            if (payload["total"]?.Value<int>() != 4)
+                Assert.Ignore($"A different PlayMode discovery job won the lookup (job {jobId} not selected).");
             Assert.That(payload["count"]?.Value<int>(), Is.EqualTo(4));
             Assert.That(payload["truncated"]?.Value<bool>(), Is.False);
         }
@@ -269,7 +269,7 @@ namespace UnitySkills.Tests.Core
                 GameObjectFinder.InvalidateCache();
 
                 // maxDepth 1: the root's children are walked, but the children's children are not.
-                var payload = Payload("scene_get_hierarchy", "{\"maxDepth\":1}");
+                var payload = Payload("scene", "{\"action\":\"get_hierarchy\",\"maxDepth\":1}");
                 var rootNode = FindNode(payload["hierarchy"] as JArray, "__hier_root__");
                 Assert.That(rootNode, Is.Not.Null, "Probe root missing from the hierarchy.");
 
@@ -298,7 +298,7 @@ namespace UnitySkills.Tests.Core
             {
                 GameObjectFinder.InvalidateCache();
 
-                var payload = Payload("scene_get_hierarchy", "{\"maxDepth\":3}");
+                var payload = Payload("scene", "{\"action\":\"get_hierarchy\",\"maxDepth\":3}");
                 var node = FindNode(payload["hierarchy"] as JArray, "__hier_leaf__");
 
                 Assert.That(node, Is.Not.Null);
@@ -325,7 +325,7 @@ namespace UnitySkills.Tests.Core
                 b.transform.SetParent(root.transform);
                 GameObjectFinder.InvalidateCache();
 
-                var payload = Payload("scene_get_hierarchy", "{\"maxDepth\":5}");
+                var payload = Payload("scene", "{\"action\":\"get_hierarchy\",\"maxDepth\":5}");
                 var node = FindNode(payload["hierarchy"] as JArray, "__hier_two__");
 
                 Assert.That(node, Is.Not.Null);
@@ -360,11 +360,11 @@ namespace UnitySkills.Tests.Core
         /// attached to it -- not necessarily what the caller had in mind, and if shared, the same
         /// asset multiple objects point to. Echo the resolved path so the caller can confirm which <c>.mat</c> this describes before acting on it.
         /// </summary>
-        [TestCase("material_get_properties")]
-        [TestCase("material_get_keywords")]
-        public void MaterialGetters_LookupByGameObject_EchoTheResolvedAssetPath(string skill)
+        [TestCase(true, false)]
+        [TestCase(false, true)]
+        public void MaterialGetters_LookupByGameObject_EchoTheResolvedAssetPath(bool includeProperties, bool includeKeywords)
         {
-            Assume.That(SkillRouter.HasSkill(skill), Is.True);
+            Assert.That(SkillRouter.HasSkill("material"), Is.True);
 
             var assetPath = CreateMaterialAsset("__mat_echo__");
             var go = GameObject.CreatePrimitive(PrimitiveType.Cube);
@@ -375,10 +375,12 @@ namespace UnitySkills.Tests.Core
                     AssetDatabase.LoadAssetAtPath<Material>(assetPath);
                 GameObjectFinder.InvalidateCache();
 
-                var payload = Payload(skill, "{\"name\":\"__mat_owner__\"}");
+                var args = new JObject { ["action"] = "get_info", ["name"] = "__mat_owner__",
+                    ["includeProperties"] = includeProperties, ["includeKeywords"] = includeKeywords };
+                var payload = Payload("material", args.ToString(Formatting.None));
 
                 Assert.That(payload["materialPath"]?.ToString(), Is.EqualTo(assetPath),
-                    $"{skill} must report which .mat it inspected when reached through a GameObject.");
+                    "material:get_info must report which .mat it inspected when reached through a GameObject.");
             }
             finally
             {
@@ -387,26 +389,28 @@ namespace UnitySkills.Tests.Core
             }
         }
 
-        [TestCase("material_get_properties")]
-        [TestCase("material_get_keywords")]
-        public void MaterialGetters_LookupByPath_EchoTheSamePathBack(string skill)
+        [TestCase(true, false)]
+        [TestCase(false, true)]
+        public void MaterialGetters_LookupByPath_EchoTheSamePathBack(bool includeProperties, bool includeKeywords)
         {
-            Assume.That(SkillRouter.HasSkill(skill), Is.True);
+            Assert.That(SkillRouter.HasSkill("material"), Is.True);
             var assetPath = CreateMaterialAsset("__mat_direct__");
 
-            var payload = Payload(skill, "{\"path\":" + JsonConvert.ToString(assetPath) + "}");
+            var args = new JObject { ["action"] = "get_info", ["path"] = assetPath,
+                ["includeProperties"] = includeProperties, ["includeKeywords"] = includeKeywords };
+            var payload = Payload("material", args.ToString(Formatting.None));
 
             Assert.That(payload["materialPath"]?.ToString(), Is.EqualTo(assetPath),
                 "The echo has to hold for the direct lookup too, or callers cannot rely on it.");
         }
 
-        [TestCase("material_get_properties")]
-        [TestCase("material_get_keywords")]
-        public void MaterialGetters_DeclareMaterialPathAmongTheirOutputs(string skill)
+        [Test]
+        public void MaterialGetter_DeclaresMaterialPathAmongItsOutputs()
         {
             // agent plans off of Outputs; a field that only exists in the payload but isn't declared won't be looked for by anyone.
-            Assume.That(SkillRouter.TryGetSkill(skill, out var info), Is.True);
-            Assert.That(info.Outputs, Does.Contain("materialPath"));
+            Assert.That(SkillRouter.TryGetSkill("material", out var info), Is.True);
+            Assert.That(info.TryGetAction("get_info", out var action), Is.True);
+            Assert.That(action.Outputs, Does.Contain("materialPath"));
         }
 
         // ---------- unknown values passed to ?category= / ?operation= ----------
@@ -471,7 +475,7 @@ namespace UnitySkills.Tests.Core
                 .OrderByDescending(g => g.Count())
                 .Select(g => g.Key.ToString())
                 .FirstOrDefault();
-            Assume.That(category, Is.Not.Null, "No categorized skills in the registry.");
+            Assert.That(category, Is.Not.Null, "No categorized skills in the registry.");
 
             var response = JObject.Parse(SkillRouter.GetFilteredManifest($"?category={category}"));
             Assert.That(response["errorCode"], Is.Null, response.ToString(Formatting.None));
@@ -501,6 +505,8 @@ namespace UnitySkills.Tests.Core
         [TestCase("/skills", "?operation=NoSuchOperationForEtagTests")]
         [TestCase("/skills/schema", "?category=NoSuchCategoryForEtagTests")]
         [TestCase("/skills/schema", "?operation=NoSuchOperationForEtagTests")]
+        [TestCase("/skills/schema", "?names=&wire=v2&notes=0")]
+        [TestCase("/skills/schema", "?names=component:get&wire=v2&notes=0&operation=NoSuchOperationForEtagTests")]
         public void ServerHandler_RejectedFilterValue_Answers400WithNoETag(string path, string query)
         {
             var keysBefore = EtagCacheKeys();
@@ -533,6 +539,34 @@ namespace UnitySkills.Tests.Core
                 $"GET {path} carries no ETag, so no client can ever get a 304 for it.");
         }
 
+        [Test]
+        public void ServerHandler_NamedSignaturesHaveIndependentBodiesAndETags()
+        {
+            const string path = "/skills/schema";
+            const string full = "?names=component&action=remove&wire=v2";
+            const string shortQuery = full + "&notes=0";
+            var (fullStatus, fullETag, fullJson) = ProcessGetOnMainThread(path, full);
+            Assert.That(fullStatus, Is.EqualTo(200));
+            Assert.That(SkillRouter.TryGetCachedGetResponse(path, shortQuery, out _, out _), Is.False);
+
+            var (shortStatus, shortETag, shortJson) = ProcessGetOnMainThread(path, shortQuery, fullETag);
+            Assert.That(shortStatus, Is.EqualTo(200));
+            Assert.That(shortETag, Is.Not.Null.And.Not.EqualTo(fullETag));
+            Assert.That(shortJson, Is.Not.EqualTo(fullJson));
+            Assert.That(SkillRouter.TryGetCachedGetResponse(path, shortQuery, out var cachedShort, out var cachedShortETag), Is.True);
+            Assert.That(cachedShort, Is.EqualTo(shortJson));
+            Assert.That(cachedShortETag, Is.EqualTo(shortETag));
+            Assert.That(SkillRouter.TryGetCachedGetResponse(path, full, out var cachedFull, out var cachedFullETag), Is.True);
+            Assert.That(cachedFull, Is.EqualTo(fullJson));
+            Assert.That(cachedFullETag, Is.EqualTo(fullETag));
+
+            var (matchedStatus, matchedETag, matchedBody) = ProcessGetOnMainThread(path, shortQuery, shortETag);
+            Assert.That(matchedStatus, Is.EqualTo(304));
+            Assert.That(matchedETag, Is.EqualTo(shortETag));
+            Assert.That(matchedBody, Is.Null.Or.Empty);
+            Assert.That(ProcessGetOnMainThread(path, full, shortETag).StatusCode, Is.EqualTo(200));
+        }
+
         // ---------- the same URL can only have one answer, warm or cold ----------
 
         /// <summary>
@@ -547,7 +581,7 @@ namespace UnitySkills.Tests.Core
             // Warm it up first, or the fast path bails for the mundane reason that "nothing has been
             // built yet," and the assertion below would prove nothing about filter validation.
             SkillRouter.GetFilteredManifest("?brief=1");
-            Assume.That(SkillRouter.TryGetCachedGetResponse("/skills", "?brief=1", out _, out _), Is.True,
+            Assert.That(SkillRouter.TryGetCachedGetResponse("/skills", "?brief=1", out _, out _), Is.True,
                 "The brief cache did not warm, so the fast path is not being exercised.");
 
             Assert.That(
@@ -570,7 +604,7 @@ namespace UnitySkills.Tests.Core
             // happens to hit a cold editor gets different bytes -- and a different ETag -- for a URL it already has cached.
             var slowPath = SkillRouter.GetFilteredManifest("?brief=1");
 
-            Assume.That(SkillRouter.TryGetCachedGetResponse("/skills", "?brief=1", out var fastPath, out _), Is.True);
+            Assert.That(SkillRouter.TryGetCachedGetResponse("/skills", "?brief=1", out var fastPath, out _), Is.True);
             Assert.That(fastPath, Is.EqualTo(slowPath),
                 "The brief catalogue differs between the HTTP-thread fast path and the main-thread " +
                 "build, so the same URL answers differently depending on cache state.");
@@ -584,7 +618,7 @@ namespace UnitySkills.Tests.Core
         /// private, and the alternative -- asserting against a reimplementation of the handler's branch -- would not actually be testing the handler.
         /// </summary>
         private static (int StatusCode, string ETag, string ResponseJson) ProcessGetOnMainThread(
-            string path, string query)
+            string path, string query, string ifNoneMatch = null)
         {
             var jobType = typeof(SkillsHttpServer).GetNestedType("RequestJob", BindingFlags.NonPublic);
             Assert.That(jobType, Is.Not.Null,
@@ -594,6 +628,7 @@ namespace UnitySkills.Tests.Core
             SetJobField(jobType, job, "HttpMethod", "GET");
             SetJobField(jobType, job, "Path", path);
             SetJobField(jobType, job, "QueryString", query);
+            SetJobField(jobType, job, "IfNoneMatch", ifNoneMatch);
             SetJobField(jobType, job, "StatusCode", 200);
 
             var processJob = typeof(SkillsHttpServer).GetMethod(
@@ -716,7 +751,7 @@ namespace UnitySkills.Tests.Core
 
             var path = AssetDatabase.GenerateUniqueAssetPath($"Assets/Temp/{name}.mat");
             var shader = Shader.Find("Standard") ?? Shader.Find("Universal Render Pipeline/Lit");
-            Assume.That(shader, Is.Not.Null, "No usable built-in shader found for the probe material.");
+            if (shader == null) Assert.Ignore("No usable built-in shader found for the probe material.");
 
             AssetDatabase.CreateAsset(new Material(shader), path);
             AssetDatabase.SaveAssets();

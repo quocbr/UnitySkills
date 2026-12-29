@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Linq;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
@@ -153,53 +154,72 @@ namespace UnitySkills.Tests.Core
             AssertGated(Skill(), false, true, "plain write (not challenged)");
         }
 
+        private static IEnumerable<(SkillRouter.SkillInfo Skill, EffectiveSkillPolicy Policy)> RegisteredPolicies()
+        {
+            foreach (var skill in SkillRouter.GetAllSkillsSnapshotUnfiltered())
+            {
+                if (!skill.HasActions)
+                    yield return (skill, skill.ResolvePolicy());
+                else
+                    foreach (var action in skill.ActionList)
+                        yield return (skill, skill.ResolvePolicy(action));
+            }
+        }
+
+        private static bool ConsumesPreviewToken(SkillRouter.SkillInfo skill, EffectiveSkillPolicy policy) =>
+            policy.ActionInfo?.AllowedParameterSet.Contains("confirmToken") ??
+            skill.ParameterNames.Contains("confirmToken", StringComparer.OrdinalIgnoreCase);
+
         [Test]
         public void Registry_HighRiskIsASubsetOfAllWrites_AndCoversEveryConfirmationHighRiskWrite()
         {
-            var skills = SkillRouter.GetAllSkillsSnapshotUnfiltered();
             int highRisk = 0, allWrites = 0;
-            foreach (var skill in skills)
+            foreach (var (skill, policy) in RegisteredPolicies())
             {
-                bool gatedHigh = DryRunPolicyService.IsGated(skill, DryRunPolicy.HighRisk);
-                bool gatedAll = DryRunPolicyService.IsGated(skill, DryRunPolicy.AllWrites);
+                bool gatedHigh = DryRunPolicyService.IsGated(skill, policy, DryRunPolicy.HighRisk);
+                bool gatedAll = DryRunPolicyService.IsGated(skill, policy, DryRunPolicy.AllWrites);
                 if (gatedHigh) highRisk++;
                 if (gatedAll) allWrites++;
                 if (gatedHigh)
-                    Assert.That(gatedAll, Is.True, skill.Name + ": highRisk must be a subset of allWrites");
-                if (skill.ReadOnly)
-                    Assert.That(gatedAll, Is.False, skill.Name + ": read-only skills are never gated");
-                if (!skill.ReadOnly && skill.SupportsDryRun && !skill.ParameterNames.Contains("confirmToken") &&
-                    ConfirmationTokenService.IsHighRisk(skill))
-                    Assert.That(gatedHigh, Is.True, skill.Name + ": every confirmation-high-risk write is in highRisk");
+                    Assert.That(gatedAll, Is.True, policy.PermissionKey + ": highRisk must be a subset of allWrites");
+                if (policy.ReadOnly)
+                    Assert.That(gatedAll, Is.False, policy.PermissionKey + ": read-only actions are never gated");
+                if (!policy.ReadOnly && policy.SupportsDryRun && !ConsumesPreviewToken(skill, policy) &&
+                    ConfirmationTokenService.IsHighRisk(policy))
+                    Assert.That(gatedHigh, Is.True, policy.PermissionKey + ": every confirmation-high-risk write is in highRisk");
             }
             Assert.That(highRisk, Is.GreaterThan(0));
             Assert.That(allWrites, Is.GreaterThan(highRisk));
         }
 
         [Test]
-        public void Registry_SkillsThatCannotDryRun_AreNeverGated()
+        public void Registry_ActionsThatCannotDryRun_AreNeverGated()
         {
-            var noDryRun = SkillRouter.GetAllSkillsSnapshotUnfiltered().Where(s => !s.SupportsDryRun).ToList();
-            Assert.That(noDryRun.Select(s => s.Name), Does.Contain("editor_play"), "Registry probe: editor_play declares SupportsDryRun=false.");
-            Assert.That(noDryRun.Any(s => !s.ReadOnly && SkillsModeManager.IsForbiddenInSemi(s)), Is.True,
-                "At least one of them would otherwise be gated by highRisk, so this check is not vacuous.");
+            Assert.That(SkillRouter.TryResolvePermissionKey("editor:play", out var editor, out var play), Is.True);
+            var playPolicy = editor.ResolvePolicy(play);
+            Assert.That(playPolicy.SupportsDryRun, Is.False);
+            Assert.That(playPolicy.MayEnterPlayMode, Is.True);
+            Assert.That(playPolicy.ReadOnly, Is.False);
 
-            foreach (var skill in noDryRun)
+            foreach (var (skill, policy) in RegisteredPolicies().Where(entry => !entry.Policy.SupportsDryRun))
             {
-                Assert.That(DryRunPolicyService.IsGated(skill, DryRunPolicy.HighRisk), Is.False, skill.Name);
-                Assert.That(DryRunPolicyService.IsGated(skill, DryRunPolicy.AllWrites), Is.False, skill.Name);
+                Assert.That(DryRunPolicyService.IsGated(skill, policy, DryRunPolicy.HighRisk), Is.False, policy.PermissionKey);
+                Assert.That(DryRunPolicyService.IsGated(skill, policy, DryRunPolicy.AllWrites), Is.False, policy.PermissionKey);
             }
         }
 
         [Test]
-        public void Registry_SkillsWithTheirOwnConfirmToken_AreNeverGated()
+        public void Registry_ActionsWithTheirOwnConfirmToken_AreNeverGated()
         {
-            var own = SkillRouter.GetAllSkillsSnapshotUnfiltered()
-                .Where(s => s.ParameterNames.Any(p => string.Equals(p, "confirmToken", StringComparison.OrdinalIgnoreCase)))
-                .ToList();
-            Assert.That(own.Select(s => s.Name), Is.SupersetOf(new[] { "batch_execute", "cleaner_delete_assets" }));
-            foreach (var skill in own)
-                Assert.That(DryRunPolicyService.IsGated(skill, DryRunPolicy.AllWrites), Is.False, skill.Name);
+            var own = RegisteredPolicies().Where(entry => ConsumesPreviewToken(entry.Skill, entry.Policy)).ToArray();
+            Assert.That(own.Select(entry => entry.Policy.PermissionKey),
+                Is.SupersetOf(new[] { "batch_job:execute", "project_validate:delete_assets" }));
+            foreach (var (skill, policy) in own)
+                Assert.That(DryRunPolicyService.IsGated(skill, policy, DryRunPolicy.AllWrites), Is.False, policy.PermissionKey);
+
+            Assert.That(SkillRouter.TryResolvePermissionKey("project_validate:check_empty_folders", out var validation, out var delete), Is.True);
+            Assert.That(DryRunPolicyService.IsGated(validation, validation.ResolvePolicy(delete), DryRunPolicy.AllWrites),
+                Is.True, "A sibling write must not inherit delete_assets' confirmToken exemption.");
         }
 
         // ---------- canonical hashes ----------
@@ -213,31 +233,43 @@ namespace UnitySkills.Tests.Core
         [Test]
         public void HashSkillArgs_IgnoresKeyOrderWhitespaceAndUndeclaredEnvelopeKeys()
         {
-            var skill = Registered("gameobject_create");
-            var reference = DryRunPolicyService.HashSkillArgs(skill, "{\"name\":\"A\",\"x\":1,\"nested\":{\"b\":1,\"a\":[2,{\"d\":1,\"c\":0}]}}");
+            var skill = Registered("gameobject");
+            var reference = DryRunPolicyService.HashSkillArgs(skill, "{\"action\":\"create\",\"name\":\"A\",\"x\":1,\"nested\":{\"b\":1,\"a\":[2,{\"d\":1,\"c\":0}]}}");
 
-            Assert.That(DryRunPolicyService.HashSkillArgs(skill, " {\n \"nested\" : {\"a\":[2,{\"c\":0,\"d\":1}],\"b\":1}, \"x\":1,\"name\":\"A\" } "),
+            Assert.That(DryRunPolicyService.HashSkillArgs(skill, " {\n \"nested\" : {\"a\":[2,{\"c\":0,\"d\":1}],\"b\":1}, \"x\":1,\"action\":\"create\",\"name\":\"A\" } "),
                 Is.EqualTo(reference));
             Assert.That(DryRunPolicyService.HashSkillArgs(skill,
-                "{\"name\":\"A\",\"x\":1,\"nested\":{\"b\":1,\"a\":[2,{\"d\":1,\"c\":0}]},\"Verbose\":false,\"limit\":5,\"offset\":1,\"pageOffset\":2,\"pageLimit\":3,\"_confirm\":\"c\",\"dryRunToken\":\"t\"}"),
+                "{\"action\":\"create\",\"name\":\"A\",\"x\":1,\"nested\":{\"b\":1,\"a\":[2,{\"d\":1,\"c\":0}]},\"Verbose\":false,\"limit\":5,\"offset\":1,\"pageOffset\":2,\"pageLimit\":3,\"_confirm\":\"c\",\"dryRunToken\":\"t\"}"),
                 Is.EqualTo(reference), "Envelope keys the skill does not declare never change what runs.");
+        }
+
+        [Test]
+        public void HashSkillArgs_UsesOnlyTheSelectedActionsEnvelopeParameters()
+        {
+            var skill = Registered("gameobject");
+            const string create = "{\"action\":\"create\",\"name\":\"A\"}";
+            Assert.That(DryRunPolicyService.HashSkillArgs(skill, create),
+                Is.EqualTo(DryRunPolicyService.HashSkillArgs(skill, "{\"action\":\"create\",\"name\":\"A\",\"limit\":1}")));
+            Assert.That(DryRunPolicyService.HashSkillArgs(skill, "{\"action\":\"find\",\"limit\":1}"),
+                Is.Not.EqualTo(DryRunPolicyService.HashSkillArgs(skill, "{\"action\":\"find\",\"limit\":2}")),
+                "The find action declares limit and must bind it to the token.");
         }
 
         [Test]
         public void HashSkillArgs_KeepsAReservedNameTheSkillDeclaresItself()
         {
-            var skill = Registered("asset_reimport_batch");
-            Assert.That(skill.ParameterNames, Does.Contain("limit"), "Probe precondition: asset_reimport_batch declares its own limit.");
+            var skill = Registered("asset_import");
+            Assert.That(skill.ParameterNames, Does.Contain("limit"), "Probe precondition: asset_import:reimport declares its own limit.");
 
-            Assert.That(DryRunPolicyService.HashSkillArgs(skill, "{\"searchFilter\":\"x\",\"limit\":1}"),
-                Is.Not.EqualTo(DryRunPolicyService.HashSkillArgs(skill, "{\"searchFilter\":\"x\",\"limit\":2}")),
+            Assert.That(DryRunPolicyService.HashSkillArgs(skill, "{\"action\":\"reimport\",\"searchFilter\":\"x\",\"limit\":1}"),
+                Is.Not.EqualTo(DryRunPolicyService.HashSkillArgs(skill, "{\"action\":\"reimport\",\"searchFilter\":\"x\",\"limit\":2}")),
                 "limit changes how many assets this skill reimports, so it must be part of the binding.");
         }
 
         [Test]
         public void HashSkillArgs_DistinguishesValues()
         {
-            var skill = Registered("gameobject_create");
+            var skill = Registered("gameobject");
             string Hash(string json) => DryRunPolicyService.HashSkillArgs(skill, json);
 
             Assert.That(Hash("{\"name\":\"A\"}"), Is.Not.EqualTo(Hash("{\"name\":\"B\"}")));
@@ -249,8 +281,8 @@ namespace UnitySkills.Tests.Core
         [Test]
         public void HashBatch_IgnoresKeyOrder_ButNotStepsParamsOrContinueOnError()
         {
-            var steps = JArray.Parse("[{\"skill\":\"gameobject_delete\",\"args\":{\"name\":\"A\",\"path\":\"B\"}},{\"skill\":\"scene_get_info\",\"args\":{}}]");
-            var reordered = JArray.Parse("[{\"args\":{\"path\":\"B\",\"name\":\"A\"},\"skill\":\"gameobject_delete\"},{\"args\":{},\"skill\":\"scene_get_info\"}]");
+            var steps = JArray.Parse("[{\"skill\":\"gameobject\",\"args\":{\"action\":\"delete\",\"name\":\"A\",\"path\":\"B\"}},{\"skill\":\"scene_get_info\",\"args\":{}}]");
+            var reordered = JArray.Parse("[{\"args\":{\"path\":\"B\",\"name\":\"A\",\"action\":\"delete\"},\"skill\":\"gameobject\"},{\"args\":{},\"skill\":\"scene_get_info\"}]");
             var swapped = new JArray(steps[1].DeepClone(), steps[0].DeepClone());
             var reference = DryRunPolicyService.HashBatch(steps, null, false);
 
@@ -268,38 +300,38 @@ namespace UnitySkills.Tests.Core
             var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
             var store = new OneTimeTokenStore(300, 16, () => now);
 
-            var token = store.Issue("gameobject_delete", "h1");
+            var token = store.Issue("gameobject:delete", "h1");
             Assert.That(token, Does.Match("^[A-Za-z0-9_-]{22}$"));
-            Assert.That(store.TryConsume(token, "gameobject_create", "h1", out _), Is.EqualTo(OneTimeTokenStore.Check.Mismatch));
-            Assert.That(store.TryConsume(token, "gameobject_delete", "h2", out _), Is.EqualTo(OneTimeTokenStore.Check.Mismatch));
+            Assert.That(store.TryConsume(token, "gameobject:create", "h1", out _), Is.EqualTo(OneTimeTokenStore.Check.Mismatch));
+            Assert.That(store.TryConsume(token, "gameobject:delete", "h2", out _), Is.EqualTo(OneTimeTokenStore.Check.Mismatch));
 
             now = now.AddSeconds(42);
-            Assert.That(store.TryConsume(token, "GameObject_Delete", "h1", out var age), Is.EqualTo(OneTimeTokenStore.Check.Ok),
+            Assert.That(store.TryConsume(token, "GameObject:Delete", "h1", out var age), Is.EqualTo(OneTimeTokenStore.Check.Ok),
                 "A mismatch must not burn the token for the arguments it was issued for.");
             Assert.That(age, Is.EqualTo(42));
-            Assert.That(store.TryConsume(token, "gameobject_delete", "h1", out _), Is.EqualTo(OneTimeTokenStore.Check.Unknown));
+            Assert.That(store.TryConsume(token, "gameobject:delete", "h1", out _), Is.EqualTo(OneTimeTokenStore.Check.Unknown));
 
-            var stale = store.Issue("gameobject_delete", "h1");
+            var stale = store.Issue("gameobject:delete", "h1");
             now = now.AddSeconds(301);
-            Assert.That(store.TryConsume(stale, "gameobject_delete", "h1", out _), Is.EqualTo(OneTimeTokenStore.Check.Expired));
-            Assert.That(store.TryConsume(null, "gameobject_delete", "h1", out _), Is.EqualTo(OneTimeTokenStore.Check.Unknown));
+            Assert.That(store.TryConsume(stale, "gameobject:delete", "h1", out _), Is.EqualTo(OneTimeTokenStore.Check.Expired));
+            Assert.That(store.TryConsume(null, "gameobject:delete", "h1", out _), Is.EqualTo(OneTimeTokenStore.Check.Unknown));
         }
 
         [Test]
         public void ConfirmationTokens_AndDryRunTokens_NeverCrossOver()
         {
-            var skill = Registered("gameobject_delete");
-            const string args = "{\"name\":\"CrossOverProbe\"}";
+            var skill = Registered("gameobject");
+            const string args = "{\"action\":\"delete\",\"name\":\"CrossOverProbe\"}";
             var hash = DryRunPolicyService.HashSkillArgs(skill, args);
 
-            var (confirmToken, _) = ConfirmationTokenService.IssueToken(skill.Name, args);
-            Assert.That(DryRunPolicyService.TryConsume(confirmToken, skill.Name, hash, out _), Is.EqualTo(OneTimeTokenStore.Check.Unknown));
+            var (confirmToken, _) = ConfirmationTokenService.IssueToken("gameobject:delete", args);
+            Assert.That(DryRunPolicyService.TryConsume(confirmToken, "gameobject:delete", hash, out _), Is.EqualTo(OneTimeTokenStore.Check.Unknown));
 
-            var dryRunToken = DryRunPolicyService.IssueToken(skill.Name, hash);
-            Assert.That(ConfirmationTokenService.TryConsume(dryRunToken, skill.Name, args), Is.False);
+            var dryRunToken = DryRunPolicyService.IssueToken("gameobject:delete", hash);
+            Assert.That(ConfirmationTokenService.TryConsume(dryRunToken, "gameobject:delete", args), Is.False);
 
-            Assert.That(ConfirmationTokenService.TryConsume(confirmToken, skill.Name, args), Is.True, "Each store still honors its own token.");
-            Assert.That(DryRunPolicyService.TryConsume(dryRunToken, skill.Name, hash, out _), Is.EqualTo(OneTimeTokenStore.Check.Ok));
+            Assert.That(ConfirmationTokenService.TryConsume(confirmToken, "gameobject:delete", args), Is.True, "Each store still honors its own token.");
+            Assert.That(DryRunPolicyService.TryConsume(dryRunToken, "gameobject:delete", hash, out _), Is.EqualTo(OneTimeTokenStore.Check.Ok));
         }
 
         [Test]

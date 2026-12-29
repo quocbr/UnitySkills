@@ -15,7 +15,7 @@ namespace UnitySkills.Tests.Core
         [Test]
         public void Execute_WithUnknownTransformParameters_ReturnsStructuredErrorAndSuggestions()
         {
-            var response = JObject.Parse(SkillRouter.Execute("gameobject_set_transform", @"{""x"":0,""y"":1,""z"":2}"));
+            var response = JObject.Parse(SkillRouter.Execute("gameobject", @"{""action"":""set_transform"",""x"":0,""y"":1,""z"":2}"));
 
             Assert.That(response["status"]?.ToString(), Is.EqualTo("error"));
             StringAssert.Contains("Unknown parameters", response["error"]?.ToString());
@@ -32,7 +32,7 @@ namespace UnitySkills.Tests.Core
         [Test]
         public void Execute_WithUnknownShaderParameter_SuggestsCanonicalParameter()
         {
-            var response = JObject.Parse(SkillRouter.Execute("shader_find", @"{""shaderName"":""Standard""}"));
+            var response = JObject.Parse(SkillRouter.Execute("shader", @"{""action"":""list"",""shaderName"":""Standard""}"));
 
             Assert.That(response["status"]?.ToString(), Is.EqualTo("error"));
 
@@ -45,7 +45,7 @@ namespace UnitySkills.Tests.Core
         [Test]
         public void Plan_WithTimelineAssetPath_ReturnsSemanticValidationError()
         {
-            var response = JObject.Parse(SkillRouter.Plan("timeline_list_tracks", @"{""path"":""Assets/TL.playable""}"));
+            var response = JObject.Parse(SkillRouter.Plan("timeline", @"{""action"":""get_info"",""path"":""Assets/TL.playable""}"));
 
             Assert.That(response["status"]?.ToString(), Is.EqualTo("plan"));
             Assert.That(response["valid"]?.Value<bool>(), Is.False);
@@ -68,9 +68,9 @@ namespace UnitySkills.Tests.Core
         {
             // An entityId that names nothing is reported under both semanticErrors keys, "field" and "parameter":
             // the router's synthetic locator once emitted only "parameter", so a skill's own analyzer re-reporting the
-            // same failed lookup under "field" was never recognized as a duplicate. animator_get_info declares entityId
+            // same failed lookup under "field" was never recognized as a duplicate. animator:get_info declares entityId
             // itself, so SkillPlanningService.ApplyEntityIdLocatorChecks reports it, with the synthetic locator's wording.
-            var response = JObject.Parse(SkillRouter.Plan("animator_get_info", @"{""entityId"":""does-not-exist""}"));
+            var response = JObject.Parse(SkillRouter.Plan("animator", @"{""action"":""get_info"",""entityId"":""does-not-exist""}"));
 
             Assert.That(response["valid"]?.Value<bool>(), Is.False);
 
@@ -91,9 +91,12 @@ namespace UnitySkills.Tests.Core
         [TestCase(@"{""pageLimit"":0}", "pageLimit")]
         public void DryRun_WithMalformedReservedParameter_MatchesExecuteRejection(string json, string parameterName)
         {
-            // editor_get_tags declares no parameters of its own, so none of these five reserved envelope names
+            // editor:tags declares no parameters of its own, so none of these five reserved envelope names
             // can be its literal parameter - the request body is only ever read by the reserved-parameter path.
-            var dry = JObject.Parse(SkillRouter.DryRun("editor_get_tags", json));
+            var args = JObject.Parse(json);
+            args["action"] = "tags";
+            string body = args.ToString(Formatting.None);
+            var dry = JObject.Parse(SkillRouter.DryRun("editor", body));
             Assert.That(dry["valid"]?.Value<bool>(), Is.False,
                 $"dryRun must reject a malformed '{parameterName}' the same way Execute would - " +
                 "previewing a call that Execute would refuse is exactly what dryRun is for.");
@@ -104,7 +107,7 @@ namespace UnitySkills.Tests.Core
                 Does.Contain(parameterName));
 
             // Same body, no ?mode=dryRun: Execute must still refuse it (the contract dryRun is now agreeing with).
-            var executed = JObject.Parse(SkillRouter.Execute("editor_get_tags", json));
+            var executed = JObject.Parse(SkillRouter.Execute("editor", body));
             Assert.That(executed["status"]?.ToString(), Is.EqualTo("error"));
             Assert.That(executed["errorCode"]?.ToString(), Is.EqualTo("TYPE_MISMATCH"));
         }
@@ -115,22 +118,23 @@ namespace UnitySkills.Tests.Core
             // Canary: isolates metadata attachment from the validation-pipeline computation below. If this ever
             // fails, the attribute itself isn't reaching the registry (reflection/registration bug); if only the
             // tests below fail while this one passes, the bug is downstream in IsParameterRequired/ValidateParameters.
-            Assert.That(SkillRouter.TryGetSkill("material_create", out var skill), Is.True, "material_create is not registered.");
-            Assert.That(skill.RequiredParams, Is.Not.Null.And.Contains("name"));
+            Assert.That(SkillRouter.TryGetSkill("material", out var skill), Is.True, "material is not registered.");
+            Assert.That(skill.TryGetAction("create", out var action), Is.True);
+            Assert.That(action.RequiredParams, Is.Not.Null.And.Contains("name"));
         }
 
         [Test]
         public void MaterialCreate_MissingName_ReportsMissingParam()
         {
-            // material_create.name has no CLR default and was never declared RequiredParams, so an omitted
+            // material:create.name has no CLR default and was never declared RequiredParams, so an omitted
             // name used to sail through dryRun as valid and fail deep inside (a null Material.name).
-            var dry = JObject.Parse(SkillRouter.DryRun("material_create", "{}"));
+            var dry = JObject.Parse(SkillRouter.DryRun("material", "{\"action\":\"create\"}"));
             Assert.That(dry["valid"]?.Value<bool>(), Is.False, dry.ToString(Formatting.None));
             var missingParams = (JArray)dry["validation"]?["missingParams"];
             Assert.That(missingParams?.Select(token => token.ToString()), Does.Contain("name"),
                 dry.ToString(Formatting.None));
 
-            var executed = JObject.Parse(SkillRouter.Execute("material_create", "{}"));
+            var executed = JObject.Parse(SkillRouter.Execute("material", "{\"action\":\"create\"}"));
             Assert.That(executed["status"]?.ToString(), Is.EqualTo("error"), executed.ToString(Formatting.None));
             Assert.That(executed["errorCode"]?.ToString(), Is.EqualTo("MISSING_PARAM"));
         }
@@ -140,8 +144,8 @@ namespace UnitySkills.Tests.Core
         {
             // Adding the guard must not touch the behaviour of a call that already provides name: in-memory
             // (no savePath) so the test writes nothing to disk.
-            var response = JObject.Parse(SkillRouter.Execute("material_create",
-                @"{""name"":""__m7_missing_param_probe__""}"));
+            var response = JObject.Parse(SkillRouter.Execute("material",
+                @"{""action"":""create"",""name"":""__m7_missing_param_probe__""}"));
             var result = response["result"];
             Assert.That(result?["success"]?.Value<bool>(), Is.True, response.ToString(Formatting.None));
             Assert.That(result?["name"]?.ToString(), Is.EqualTo("__m7_missing_param_probe__"));
@@ -154,14 +158,12 @@ namespace UnitySkills.Tests.Core
         [Test]
         public void SmartReferenceBind_MissingTargetName_ReportsMissingParam()
         {
-            // targetName has no CLR default, no alias and no _requiredInputGroups coverage (unlike componentName,
-            // which the "component" group already protects) - it used to reach GameObjectFinder.Find(name: null)
-            // and fail with a generic "not found" instead of a clean MISSING_PARAM.
-            var dry = JObject.Parse(SkillRouter.DryRun("smart_reference_bind",
-                @"{""componentName"":""Transform"",""fieldName"":""spawns""}"));
+            // One of the target locators is required; the planner reports a useful field even when no name is given.
+            var dry = JObject.Parse(SkillRouter.DryRun("scene_layout",
+                @"{""action"":""auto_bind"",""componentName"":""Transform"",""fieldName"":""spawns""}"));
             Assert.That(dry["valid"]?.Value<bool>(), Is.False);
-            var missingParams = (JArray)dry["validation"]?["missingParams"];
-            Assert.That(missingParams?.Select(token => token.ToString()), Does.Contain("targetName"));
+            var semanticErrors = (JArray)dry["validation"]?["semanticErrors"];
+            Assert.That(semanticErrors?.Any(error => (string)error["parameter"] == "targetName"), Is.True);
         }
 
         [Test]
@@ -185,7 +187,7 @@ namespace UnitySkills.Tests.Core
                 object result = null;
                 Assert.DoesNotThrow(() =>
                 {
-                    result = ScriptSkills.ScriptReplace(relativePath, "X", null, isRegex: true, checkCompile: false);
+                    result = ScriptSkills.ManageScript("replace", scriptPath: relativePath, find: "X", replace: null, isRegex: true, checkCompile: false);
                 });
 
                 Assert.That(File.ReadAllText(absolutePath), Is.EqualTo("abc"),

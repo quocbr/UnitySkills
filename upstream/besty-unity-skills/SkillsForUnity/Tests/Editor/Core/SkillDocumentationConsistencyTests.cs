@@ -15,7 +15,10 @@ namespace UnitySkills.Tests.Core
     public class SkillDocumentationConsistencyTests
     {
         private static readonly Regex SkillHeadingRegex =
-            new Regex(@"^###\s+`?(?<name>[a-z0-9]+(?:_[a-z0-9]+)+)`?\s*$", RegexOptions.Compiled);
+            new Regex(@"^###\s+`?(?<name>[a-z][a-z0-9_]*(?::[a-z][a-z0-9_]*)?)`?\s*$", RegexOptions.Compiled);
+
+        private static readonly Regex ActionSubHeadingRegex =
+            new Regex(@"^####\s+`?(?:(?<skill>[a-z][a-z0-9_]*):)?(?<action>[a-z][a-z0-9_]*)`?\s*$", RegexOptions.Compiled);
 
         /// <summary>
         /// Any ATX heading whose text looks like a skill name, at any level. Only exactly three '#' open a skill
@@ -23,22 +26,25 @@ namespace UnitySkills.Tests.Core
         /// every comparison, which is how a whole module once left this check while the test stayed green.
         /// </summary>
         private static readonly Regex AnyLevelSkillHeadingRegex =
-            new Regex(@"^(?<hashes>#{1,6})\s+`?(?<name>[a-z0-9]+(?:_[a-z0-9]+)+)`?\s*$", RegexOptions.Compiled);
+            new Regex(@"^(?<hashes>#{1,6})\s+`?(?<name>[a-z][a-z0-9_]*)`?\s*$", RegexOptions.Compiled);
 
         /// <summary>
-        /// A complete code-span in the top-level SKILL.md that looks like a skill name. Requires backticks on both
-        /// sides, so a wildcard pattern like `workflow_session_*` doesn't match as a whole and needs no extra exemption.
+        /// A complete code-span in the top-level SKILL.md that looks like a skill name (or skill:action pair).
+        /// Requires backticks on both sides, so a wildcard pattern like `workflow_session_*` doesn't match as a whole.
         /// </summary>
         private static readonly Regex RootDocSkillTokenRegex =
             new Regex(@"`(?<name>[a-z0-9]+(?:_[a-z0-9]+)+)`", RegexOptions.Compiled);
+
+        private static readonly Regex RootDocSkillActionTokenRegex =
+            new Regex(@"`(?<skill>[a-z][a-z0-9_]*):(?<action>[a-z][a-z0-9_]*)`", RegexOptions.Compiled);
 
         /// <summary>Module-level public functions in unity_skills.py (zero indentation, not starting with _).</summary>
         private static readonly Regex PythonModuleDefRegex =
             new Regex(@"^def (?<name>[a-z][a-z0-9_]*)\(", RegexOptions.Compiled | RegexOptions.Multiline);
 
-        /// <summary>Relative links in skills/SKILL.md pointing to sibling module docs: `(./&lt;module&gt;/SKILL.md)`.</summary>
+        /// <summary>Relative links in skills/INDEX.md pointing to sibling module docs: `(./&lt;module&gt;/MODULE.md)`.</summary>
         private static readonly Regex ModuleLinkRegex =
-            new Regex(@"\(\./(?<module>[A-Za-z0-9._-]+)/SKILL\.md\)", RegexOptions.Compiled);
+            new Regex(@"\(\./(?<module>[A-Za-z0-9._-]+)/MODULE\.md\)", RegexOptions.Compiled);
 
         /// <summary>Any inline markdown link, with the optional title form `[text](target "title")`.</summary>
         private static readonly Regex MarkdownLinkRegex =
@@ -65,6 +71,8 @@ namespace UnitySkills.Tests.Core
             "server_restored", "playmode_changed", "console_error", "job_completed", "job_failed",
             // Response field / body wording
             "rolled_back", "module_verb",
+            // play_scenario:run step kinds
+            "wait_frames", "wait_seconds", "wait_condition", "ui_interact", "capture_frame",
         };
 
         private static readonly HashSet<string> AdvisoryModules = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -93,13 +101,22 @@ namespace UnitySkills.Tests.Core
             "yooasset-design",
             "pico-design",
             "qframework-design",
+            "hybridclr-design",
+            "cinemachine-design",
+            "inputsystem-design",
+            "uitoolkit-design",
+            "luban-design",
+            "spine-design",
+            "r3-design",
+            "vcontainer-design",
+            "fmod-design",
             "yaml-editing",
             // Added in v2.6.0: manual-* are pure manual-operation guides (0 REST skill endpoints), same as adr, likewise exempted.
             "manual-gameobject",
             "manual-component",
             "manual-material",
             "manual-scene",
-            // skills/SKILL.md's index already states unity-cli belongs to the same category as manual-* /
+            // skills/INDEX.md's index already states unity-cli belongs to the same category as manual-* /
             // *-design: "pure doc modules defining no REST skills."
             "unity-cli",
             // Pure authoring guide for extending the plugin itself (0 REST skills), added with the
@@ -112,9 +129,10 @@ namespace UnitySkills.Tests.Core
         /// <summary>
         /// Module doc directories whose name is not simply a <see cref="SkillCategory"/> name. Every entry is
         /// derived from the actual [UnitySkill] declarations, never guessed:
-        ///   batch    -> BatchSkills.cs registers into Workflow + Validation; there is no Batch category.
-        ///   bookmark -> the bookmark_* skills declared by WorkflowSkills.cs, split into their own doc directory.
-        ///   history  -> the history_* skills declared by WorkflowSkills.cs, likewise.
+        ///   batch    -> BatchSkills.cs, whose skills belong to Workflow.
+        ///   bookmark -> Scene View bookmark actions in Camera.
+        ///   history  -> Native Undo and redo actions in Workflow.
+        ///   cleaner  -> Asset cleanup actions in Validation.
         ///   importer -> one doc covering the four import-settings categories, declared by
         ///               AssetImportSkills.cs / AudioSkills.cs / TextureSkills.cs / ModelSkills.cs.
         /// Debug deliberately has no entry: DiagnoseSkills.cs registers into SkillCategory.Debug, which the
@@ -123,9 +141,14 @@ namespace UnitySkills.Tests.Core
         private static readonly Dictionary<string, SkillCategory[]> ModuleCategoryExceptions =
             new Dictionary<string, SkillCategory[]>(StringComparer.OrdinalIgnoreCase)
             {
-                { "batch", new[] { SkillCategory.Workflow, SkillCategory.Validation } },
-                { "bookmark", new[] { SkillCategory.Workflow } },
+                { "batch", new[] { SkillCategory.Workflow } },
+                { "bookmark", new[] { SkillCategory.Camera } },
                 { "history", new[] { SkillCategory.Workflow } },
+                { "input_actions", new[] { SkillCategory.InputActions } },
+                { "unity_2d", new[] { SkillCategory.Unity2D } },
+                { "cleaner", new[] { SkillCategory.Cleaner, SkillCategory.Validation } },
+                { "graphics", new[] { SkillCategory.Graphics, SkillCategory.URP } },
+                { "volume", new[] { SkillCategory.Volume, SkillCategory.PostProcess } },
                 {
                     "importer",
                     new[]
@@ -144,32 +167,20 @@ namespace UnitySkills.Tests.Core
         /// </summary>
         private static readonly HashSet<string> SchemaOnlyModules = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
+            "bookmark",
+            "cleaner",
+            "history",
             "hybridclr",
-            "importer",
             "netcode",
             "probuilder",
-            "uitoolkit",
             "xr",
             "yooasset"
         };
 
         /// <summary>
-        /// Skills deliberately documented under more than one module directory. Today this is only the Workflow
-        /// module doc re-stating skills that also own a dedicated directory (bookmark/, history/), which is
-        /// routing redundancy rather than drift. Anything not registered here is reported, and a registered name
-        /// that is no longer duplicated is reported as stale - the duplicate check is what stops the same skill
-        /// from being described two different ways in two files after the entry/reference split.
+        /// Skills deliberately documented under more than one module directory.
         /// </summary>
-        private static readonly HashSet<string> KnownCrossModuleDuplicates = new HashSet<string>(StringComparer.Ordinal)
-        {
-            "bookmark_delete",
-            "bookmark_goto",
-            "bookmark_list",
-            "bookmark_set",
-            "history_get_current",
-            "history_redo",
-            "history_undo"
-        };
+        private static readonly HashSet<string> KnownCrossModuleDuplicates = new HashSet<string>(StringComparer.Ordinal);
 
         /// <summary>
         /// Relative doc links that are known to be broken and predate the link check, keyed exactly as
@@ -180,37 +191,23 @@ namespace UnitySkills.Tests.Core
         private static readonly HashSet<string> KnownBrokenDocLinks = new HashSet<string>(StringComparer.Ordinal);
 
         /// <summary>
-        /// The doc-split pilots and the skills each one owns: an entry SKILL.md with the module's shared rules plus
+        /// The doc-split pilots and the skills each one owns: an entry MODULE.md with the module's shared rules plus
         /// one reference/&lt;skill_name&gt;.md per skill. Ownership is resolved per pilot rather than by directory
-        /// name: gameobject, component and script map to the like-named category, but batch maps to Workflow +
-        /// Validation, which also hold the workflow/ and validation/ modules' skills - so the batch module is defined
-        /// as what BatchSkills.cs declares.
+        /// name. BatchSkills and WorkflowSkills share a category, so their modules use the declaring type.
         /// </summary>
         private static readonly (string Module, Func<CodeSkill, bool> Owns)[] PilotModules =
         {
-            ("gameobject", skill => skill.Attribute.Category == SkillCategory.GameObject),
-            ("component", skill => skill.Attribute.Category == SkillCategory.Component),
             ("batch", skill => skill.Method.DeclaringType?.Name == "BatchSkills"),
-            ("script", skill => skill.Attribute.Category == SkillCategory.Script),
-            ("material", skill => skill.Attribute.Category == SkillCategory.Material),
-            ("editor", skill => skill.Attribute.Category == SkillCategory.Editor),
             ("cinemachine", skill => skill.Attribute.Category == SkillCategory.Cinemachine),
-            ("particle", skill => skill.Attribute.Category == SkillCategory.Particle),
             ("workflow", skill => skill.Method.DeclaringType?.Name == "WorkflowSkills"),
             ("addressables", skill => skill.Attribute.Category == SkillCategory.Addressables),
             ("behavior", skill => skill.Attribute.Category == SkillCategory.Behavior),
-            ("camera", skill => skill.Attribute.Category == SkillCategory.Camera),
-            ("event", skill => skill.Attribute.Category == SkillCategory.Event),
-            ("light", skill => skill.Attribute.Category == SkillCategory.Light),
-            ("prefab", skill => skill.Attribute.Category == SkillCategory.Prefab),
             ("qframework", skill => skill.Attribute.Category == SkillCategory.QFramework),
-            ("terrain", skill => skill.Attribute.Category == SkillCategory.Terrain),
-            ("ui", skill => skill.Attribute.Category == SkillCategory.UI),
         };
 
         /// <summary>
         /// Byte budget per pilot module entry, same measurement as <see cref="RootSkillDoc_ShouldStayWithinByteBudget"/>:
-        /// LF-normalised UTF-8 over the whole entry file, frontmatter included. The entry is what an agent reads before
+        /// LF-normalised UTF-8 over the whole entry file. The entry is what an agent reads before
         /// every call to the module, so its size is a recurring cost; reference/*.md files are read on demand and are
         /// deliberately not budgeted.
         ///
@@ -220,27 +217,25 @@ namespace UnitySkills.Tests.Core
         private static readonly Dictionary<string, int> PilotEntryByteBudgets = new Dictionary<string, int>(StringComparer.Ordinal)
         {
             // round4 benchmark candidate entries plus ~4% headroom.
-            { "gameobject", 5120 },
-            { "component", 6208 },
             { "batch", 8448 },
-            { "script", 5184 },
             // 3.0 split pilots: entry size at the split plus ~4% headroom, rounded up to 64 bytes.
-            { "material", 6528 },
-            { "editor", 5056 },
             { "cinemachine", 6464 },
-            { "particle", 14080 },
             // 3.0 checkpoint-first rewrite (design cap 6 KB): entry size at the rewrite plus ~4% headroom, rounded up to 64 bytes.
             { "workflow", 6144 },
             // 3.0 module doc overhaul (entries capped at 6 KB): entry size at the split plus ~4% headroom, rounded up to 64 bytes.
             { "addressables", 4672 },
             { "behavior", 4736 },
-            { "camera", 3648 },
-            { "event", 3712 },
-            { "light", 3904 },
-            { "prefab", 6336 },
             { "qframework", 6400 },
-            { "terrain", 3648 },
-            { "ui", 6272 }
+        };
+
+        // Non-pilot module entries: default 8192 bytes, same measurement. Over-default entries are listed here with
+        // measured size plus ~4% headroom, rounded up to 64 bytes. New modules get the default; do not raise a value to go green.
+        private const int ModuleEntryDefaultByteBudget = 8192;
+
+        private static readonly Dictionary<string, int> ModuleEntryByteBudgetExceptions = new Dictionary<string, int>(StringComparer.Ordinal)
+        {
+            { "console", 8832 },
+            { "skill-creator", 8768 }
         };
 
         [Test]
@@ -266,10 +261,20 @@ namespace UnitySkills.Tests.Core
             // may be described in two files, and checking only the last one read would silently drop the other.
             foreach (var doc in docSkills
                          .OrderBy(x => x.Name, StringComparer.Ordinal)
+                         .ThenBy(x => x.Action ?? string.Empty, StringComparer.Ordinal)
                          .ThenBy(x => x.RelativePath, StringComparer.Ordinal))
             {
                 if (codeSkills.TryGetValue(doc.Name, out var codeSkill))
                 {
+                    if (!string.IsNullOrEmpty(doc.Action))
+                    {
+                        if (!codeSkill.Actions.ContainsKey(doc.Action))
+                        {
+                            issues.Add($"幽灵 Action: {doc.RelativePath}:{doc.Line} -> `{doc.Name}:{doc.Action}`");
+                            continue;
+                        }
+                    }
+
                     CompareParameters(doc.Name, codeSkill, doc, issues);
                 }
             }
@@ -290,7 +295,10 @@ namespace UnitySkills.Tests.Core
             var filesScanned = 0;
             var sectionsFound = 0;
 
-            foreach (var moduleDir in Directory.GetDirectories(docsRoot).OrderBy(x => x, StringComparer.Ordinal))
+            var restModules = Directory.GetDirectories(docsRoot)
+                .Where(path => IsRestModule(Path.GetFileName(path)))
+                .OrderBy(path => path, StringComparer.Ordinal).ToArray();
+            foreach (var moduleDir in restModules)
             {
                 if (!IsRestModule(Path.GetFileName(moduleDir)))
                 {
@@ -311,9 +319,10 @@ namespace UnitySkills.Tests.Core
                 }
             }
 
-            Assert.That(filesScanned, Is.GreaterThan(50),
+            Assert.That(filesScanned, Is.GreaterThanOrEqualTo(restModules.Length),
                 $"只扫描到 {filesScanned} 个模块文档 —— 文档目录解析多半坏了，空跑的绿色毫无意义。");
-            Assert.That(sectionsFound, Is.GreaterThan(400),
+            var modulesWithSections = restModules.Count(path => !SchemaOnlyModules.Contains(Path.GetFileName(path)));
+            Assert.That(sectionsFound, Is.GreaterThanOrEqualTo(modulesWithSections),
                 $"只找到 {sectionsFound} 个 `### skill_name` 段 —— 标题解析多半坏了。");
             AssertNoIssues(issues, "技能段标题级别错误");
         }
@@ -339,6 +348,24 @@ namespace UnitySkills.Tests.Core
 
             Assert.That(found, Is.EqualTo(new[] { (3, "component_add", 4), (7, "gameobject_create", 2) }),
                 "The check must flag '####' and '##' skill headings, and ignore fenced code and unregistered names.");
+        }
+
+        [Test]
+        public void ParameterTableParser_DistinguishesActionOverviews()
+        {
+            var lines = new[]
+            {
+                "| Action | Mode | Batch | Key Parameters |",
+                "| `create` | FullAuto | Yes | `name` |",
+                "| Parameter | Type | Required | Description |",
+                "| `name` | string | Yes | Object name |"
+            };
+            var parameters = new Dictionary<string, DocParameter>(StringComparer.Ordinal);
+            Assert.That(TryParseParameterTable(lines, 0, parameters), Is.EqualTo(-1));
+            Assert.That(TryParseParameterTable(lines, 1, parameters), Is.EqualTo(-1));
+            Assert.That(parameters, Is.Empty);
+            Assert.That(TryParseParameterTable(lines, 2, parameters), Is.EqualTo(3));
+            Assert.That(parameters.Keys, Is.EquivalentTo(new[] { "name" }));
         }
 
         /// <summary>
@@ -390,13 +417,15 @@ namespace UnitySkills.Tests.Core
             {
                 var attr = skill.Attribute;
                 var owner = $"{skill.Method.DeclaringType?.Name}.{skill.Method.Name}";
+                var actions = skill.ActionAttributes;
+                bool hasActions = actions != null && actions.Length > 0;
 
                 if (attr.Category == SkillCategory.Uncategorized)
                 {
                     issues.Add($"缺少 Category: `{skill.Name}` ({owner})");
                 }
 
-                if (attr.Operation == 0)
+                if (attr.Operation == 0 && !(hasActions && actions.All(a => a.Operation != 0)))
                 {
                     issues.Add($"缺少 Operation: `{skill.Name}` ({owner})");
                 }
@@ -406,7 +435,30 @@ namespace UnitySkills.Tests.Core
                     issues.Add($"缺少 Tags: `{skill.Name}` ({owner})");
                 }
 
-                if (skill.Method.ReturnType != typeof(void) && (attr.Outputs == null || attr.Outputs.Length == 0))
+                if (hasActions)
+                {
+                    foreach (var action in actions)
+                    {
+                        if (string.IsNullOrWhiteSpace(action.Action))
+                        {
+                            issues.Add($"[SkillAction] 缺少 Action 名称: `{skill.Name}` ({owner})");
+                            continue;
+                        }
+
+                        if (action.Operation == 0)
+                        {
+                            issues.Add($"[SkillAction] 缺少 Operation: `{skill.Name}:{action.Action}` ({owner})");
+                        }
+
+                        if (skill.Method.ReturnType != typeof(void)
+                            && (attr.Outputs == null || attr.Outputs.Length == 0)
+                            && (action.Outputs == null || action.Outputs.Length == 0))
+                        {
+                            issues.Add($"[SkillAction] 缺少 Outputs: `{skill.Name}:{action.Action}` ({owner})");
+                        }
+                    }
+                }
+                else if (skill.Method.ReturnType != typeof(void) && (attr.Outputs == null || attr.Outputs.Length == 0))
                 {
                     issues.Add($"缺少 Outputs: `{skill.Name}` ({owner})");
                 }
@@ -420,11 +472,12 @@ namespace UnitySkills.Tests.Core
         {
             var yooAssetSkillNames = LoadCodeSkills()
                 .Keys
-                .Where(name => name.StartsWith("yooasset_", StringComparison.Ordinal))
+                .Where(name => name == "yooasset" || name.StartsWith("yooasset_", StringComparison.Ordinal))
                 .OrderBy(name => name, StringComparer.Ordinal)
                 .ToArray();
             Assert.That(yooAssetSkillNames, Is.Not.Empty, "未发现 YooAsset Skill。");
 
+            SkillsLocalization.Reload();
             var english = GetLocalizationDictionary("_english");
             var chinese = GetLocalizationDictionary("_chinese");
             var issues = new List<string>();
@@ -448,7 +501,7 @@ namespace UnitySkills.Tests.Core
         // ============================================================
         // Reference consistency for the top-level unity-skills~/SKILL.md (issue #52)
         //
-        // The other tests only traverse skills/*/SKILL.md via GetDocsRoot(), giving zero coverage of the
+        // The other tests only traverse skills/*/MODULE.md via GetDocsRoot(), giving zero coverage of the
         // top-level SKILL.md - 25 ghost skill names and one bare helper name lurked undetected, eventually
         // causing the agent to repeatedly call the nonexistent `get_skill_schema` / `health_check`. The following three tests close this blind spot.
         // ============================================================
@@ -456,14 +509,22 @@ namespace UnitySkills.Tests.Core
         [Test]
         public void RootSkillDoc_ShouldNotReferenceUnregisteredSkillNames()
         {
-            var registered = LoadCodeSkills().Keys;
+            var codeSkills = LoadCodeSkills();
+            var registered = codeSkills.Keys.ToHashSet(StringComparer.Ordinal);
+            var registeredActionNames = codeSkills.Values
+                .Where(s => s.ActionAttributes != null)
+                .SelectMany(s => s.ActionAttributes)
+                .Select(a => a.Action)
+                .Where(a => !string.IsNullOrEmpty(a))
+                .ToHashSet(StringComparer.Ordinal);
+
             var doc = ReadRootSkillDoc(out var docPath);
             var issues = new List<string>();
 
             foreach (Match match in RootDocSkillTokenRegex.Matches(doc))
             {
                 var token = match.Groups["name"].Value;
-                if (registered.Contains(token) || RootDocNonSkillTokens.Contains(token))
+                if (registered.Contains(token) || registeredActionNames.Contains(token) || RootDocNonSkillTokens.Contains(token))
                 {
                     continue;
                 }
@@ -472,33 +533,93 @@ namespace UnitySkills.Tests.Core
                            "若它本就不是 skill 名，登记到 RootDocNonSkillTokens）");
             }
 
+            foreach (Match match in RootDocSkillActionTokenRegex.Matches(doc))
+            {
+                var skillName = match.Groups["skill"].Value;
+                var actionName = match.Groups["action"].Value;
+                if (!codeSkills.TryGetValue(skillName, out var skill))
+                {
+                    continue;
+                }
+
+                if (!skill.Actions.ContainsKey(actionName))
+                {
+                    issues.Add($"幽灵 Action: SKILL.md -> `{skillName}:{actionName}`（`{skillName}` 没有此 [SkillAction]）");
+                }
+            }
+
             AssertNoIssues(issues, $"顶层 SKILL.md 引用了未注册的 skill 名: {docPath}");
         }
 
         [Test]
         public void RootSkillDoc_ShouldQualifyPythonHelperCalls()
         {
-            var helpers = LoadPythonHelperNames();
             var doc = ReadRootSkillDoc(out var docPath);
+            AssertNoIssues(UnqualifiedPythonHelperCalls(doc), $"Unqualified Python helper calls in {docPath}");
+        }
 
-            // Only matches the call form `name(`: the "health" in `GET /health` in the doc is unrelated to the
-            // helper of the same name and shouldn't be treated as an unqualified call.
-            var pattern = new Regex(
-                @"(?<!unity_skills\.)\b(?<name>" +
-                string.Join("|", helpers.OrderByDescending(h => h.Length).Select(Regex.Escape)) +
-                @")\s*\(",
-                RegexOptions.Compiled);
+        [Test]
+        public void PythonHelperQualification_RequiresTheModuleOrAnActualClientMethod()
+        {
+            const string doc = "execute_batch([])\n" +
+                "unbound.execute_batch([])\n" +
+                "unknown.unity_skills.execute_batch([])\n" +
+                "unity_skills.execute_batch([])\n" +
+                "from unity_skills import UnitySkills\n" +
+                "editor = UnitySkills(port=8090)\n" +
+                "editor.execute_batch([])\n" +
+                "editor.search_skills('light')\n" + // A module helper, not a client method.
+                "editor = other\n" +
+                "editor.execute_batch([])\n" +
+                "second = unity_skills.UnitySkills(port=8091)\n" +
+                "second.execute_batch([])";
+            Assert.That(UnqualifiedPythonHelperCalls(doc), Is.EqualTo(new[]
+            {
+                "execute_batch", "unbound.execute_batch", "unknown.unity_skills.execute_batch",
+                "editor.search_skills", "editor.execute_batch"
+            }));
+        }
 
-            var issues = pattern.Matches(doc)
-                .Cast<Match>()
-                .Select(m => m.Groups["name"].Value)
-                .Distinct(StringComparer.Ordinal)
-                .OrderBy(x => x, StringComparer.Ordinal)
-                .Select(name => $"Python helper 缺少 `unity_skills.` 前缀: `{name}()` —— " +
-                                $"裸名会被 agent 当作 skill 名 POST 到 /skill/{name}")
-                .ToList();
+        private static List<string> UnqualifiedPythonHelperCalls(string doc)
+        {
+            var source = File.ReadAllText(Path.Combine(GetPackageRoot(), "scripts", "unity_skills.py"));
+            var classBody = Regex.Match(source, @"(?ms)^class UnitySkills:[^\r\n]*\r?\n(.*?)(?=^\S|\z)").Groups[1].Value;
+            var clientMethods = new HashSet<string>(
+                Regex.Matches(classBody, @"(?m)^    def ([a-z][a-z0-9_]*)\(self\b").Cast<Match>()
+                    .Select(match => match.Groups[1].Value), StringComparer.Ordinal);
+            Assert.That(clientMethods, Is.Not.Empty, "No public UnitySkills instance methods found.");
 
-            AssertNoIssues(issues, $"顶层 SKILL.md 的 Python helper 名未限定: {docPath}");
+            var helpers = LoadPythonHelperNames();
+            var call = new Regex(@"(?:(?<owner>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.)?\b(?<name>" +
+                string.Join("|", helpers.Select(Regex.Escape)) + @")\s*\(");
+            var assignment = new Regex(@"^\s*(?<var>[A-Za-z_]\w*)\s*=(?!=)\s*(?:(?<ctor>(?:unity_skills\.)?UnitySkills)\s*\()?");
+            var clients = new HashSet<string>(StringComparer.Ordinal);
+            var issues = new List<string>();
+            bool importedClient = false;
+            foreach (var line in doc.Split('\n'))
+            {
+                if (Regex.IsMatch(line, @"^\s*from\s+unity_skills\s+import\s+UnitySkills\s*(?:#.*)?$"))
+                    importedClient = true;
+
+                var binding = assignment.Match(line);
+                if (binding.Success)
+                {
+                    string variable = binding.Groups["var"].Value;
+                    string constructor = binding.Groups["ctor"].Value;
+                    if (constructor == "unity_skills.UnitySkills" || (importedClient && constructor == "UnitySkills"))
+                        clients.Add(variable);
+                    else
+                        clients.Remove(variable);
+                }
+                foreach (Match match in call.Matches(line))
+                {
+                    string owner = match.Groups["owner"].Value;
+                    string name = match.Groups["name"].Value;
+                    if (owner != "unity_skills" && !(clients.Contains(owner) && clientMethods.Contains(name)))
+                        issues.Add(owner.Length == 0 ? name : owner + "." + name);
+                }
+            }
+            return issues;
         }
 
         [Test]
@@ -544,7 +665,7 @@ namespace UnitySkills.Tests.Core
         // ============================================================
 
         /// <summary>
-        /// Module directories and skills/SKILL.md index links must be bidirectionally flush, no exemptions.
+        /// Module directories and skills/INDEX.md index links must be bidirectionally flush, no exemptions.
         ///
         /// The index is the agent's only entry point for finding module docs: a directory that exists but isn't
         /// registered is effectively invisible, and an index entry pointing at a nonexistent directory sends the
@@ -554,7 +675,7 @@ namespace UnitySkills.Tests.Core
         public void SkillsIndexDoc_ShouldLinkEveryModuleDirectory_BothWays()
         {
             var docsRoot = GetDocsRoot();
-            var indexPath = Path.Combine(docsRoot, "SKILL.md");
+            var indexPath = Path.Combine(docsRoot, "INDEX.md");
             Assert.That(File.Exists(indexPath), Is.True, $"模块索引不存在: {indexPath}");
             var index = File.ReadAllText(indexPath);
 
@@ -571,8 +692,8 @@ namespace UnitySkills.Tests.Core
             var issues = new List<string>();
             foreach (var missing in directories.Except(linked).OrderBy(x => x, StringComparer.Ordinal))
             {
-                issues.Add($"模块目录未登记进索引: {missing}/SKILL.md" +
-                           "（agent 只从 skills/SKILL.md 找模块，没登记等于这份文档不存在）");
+                issues.Add($"模块目录未登记进索引: {missing}/MODULE.md" +
+                           "（agent 只从 skills/INDEX.md 找模块，没登记等于这份文档不存在）");
             }
 
             foreach (var dangling in linked.Except(directories).OrderBy(x => x, StringComparer.Ordinal))
@@ -714,7 +835,9 @@ namespace UnitySkills.Tests.Core
                 foreach (var file in referenceFiles)
                 {
                     var expected = Path.GetFileNameWithoutExtension(file);
-                    var defined = ParseDocumentedSkills(file, pilot.Module, moduleDir);
+                    var defined = ParseDocumentedSkills(file, pilot.Module, moduleDir, codeSkills)
+                        .Where(doc => doc.Action == null)
+                        .ToList();
                     var where = $"{pilot.Module}/reference/{Path.GetFileName(file)}";
 
                     if (defined.Count != 1)
@@ -840,10 +963,10 @@ namespace UnitySkills.Tests.Core
 
             foreach (var budget in PilotEntryByteBudgets.OrderBy(x => x.Key, StringComparer.Ordinal))
             {
-                var entryPath = Path.Combine(docsRoot, budget.Key, "SKILL.md");
+                var entryPath = Path.Combine(docsRoot, budget.Key, "MODULE.md");
                 if (!File.Exists(entryPath))
                 {
-                    issues.Add($"试点入口不存在: {budget.Key}/SKILL.md ({entryPath})");
+                    issues.Add($"试点入口不存在: {budget.Key}/MODULE.md ({entryPath})");
                     continue;
                 }
 
@@ -852,7 +975,7 @@ namespace UnitySkills.Tests.Core
 
                 if (budget.Value < 0)
                 {
-                    issues.Add($"{budget.Key}/SKILL.md 预算尚未确定（登记值 {budget.Value}），当前实测 {actual} 字节。" +
+                    issues.Add($"{budget.Key}/MODULE.md 预算尚未确定（登记值 {budget.Value}），当前实测 {actual} 字节。" +
                                "预算数值应在基准对比通过后由 lead 填入 PilotEntryByteBudgets；" +
                                "在此之前本测试故意失败，避免\"没有预算\"被当成\"通过预算\"。" +
                                "do not raise the budget without regression evidence; move content to reference/");
@@ -861,13 +984,66 @@ namespace UnitySkills.Tests.Core
 
                 if (actual > budget.Value)
                 {
-                    issues.Add($"{budget.Key}/SKILL.md 为 {actual} 字节，超出 {budget.Value} 字节预算 " +
+                    issues.Add($"{budget.Key}/MODULE.md 为 {actual} 字节，超出 {budget.Value} 字节预算 " +
                                $"{actual - budget.Value} 字节。入口在每次调用该模块前都会被读取，体积是重复成本；" +
                                "do not raise the budget without regression evidence; move content to reference/");
                 }
             }
 
-            AssertNoIssues(issues, "试点模块入口超出字节预算（口径：LF 归一化 UTF-8，含 frontmatter）");
+            AssertNoIssues(issues, "试点模块入口超出字节预算（口径：LF 归一化 UTF-8，全文）");
+        }
+
+        /// <summary>
+        /// Byte budget for every non-pilot module entry: <see cref="ModuleEntryDefaultByteBudget"/> unless the module
+        /// is explicitly listed in <see cref="ModuleEntryByteBudgetExceptions"/>. Same measurement as
+        /// <see cref="PilotSkillDoc_ShouldStayWithinByteBudget"/>.
+        /// </summary>
+        [Test]
+        public void ModuleEntryDoc_ShouldStayWithinByteBudget()
+        {
+            var docsRoot = GetDocsRoot();
+            var issues = new List<string>();
+            var modules = Directory.GetDirectories(docsRoot)
+                .Where(dir => File.Exists(Path.Combine(dir, "MODULE.md")))
+                .Select(dir => Path.GetFileName(dir))
+                .ToList();
+
+            foreach (var exception in ModuleEntryByteBudgetExceptions.OrderBy(x => x.Key, StringComparer.Ordinal))
+            {
+                if (PilotEntryByteBudgets.ContainsKey(exception.Key))
+                {
+                    issues.Add($"{exception.Key} 同时登记在 PilotEntryByteBudgets 与 ModuleEntryByteBudgetExceptions，只能保留其一。");
+                }
+
+                if (!modules.Contains(exception.Key))
+                {
+                    issues.Add($"ModuleEntryByteBudgetExceptions 登记的模块不存在: {exception.Key}");
+                }
+            }
+
+            foreach (var module in modules.OrderBy(x => x, StringComparer.Ordinal))
+            {
+                if (PilotEntryByteBudgets.ContainsKey(module))
+                {
+                    continue;
+                }
+
+                var entryPath = Path.Combine(docsRoot, module, "MODULE.md");
+                var normalised = File.ReadAllText(entryPath).Replace("\r\n", "\n").Replace("\r", "\n");
+                var actual = Encoding.UTF8.GetByteCount(normalised);
+                var budget = ModuleEntryByteBudgetExceptions.TryGetValue(module, out var explicitBudget)
+                    ? explicitBudget
+                    : ModuleEntryDefaultByteBudget;
+
+                if (actual > budget)
+                {
+                    issues.Add($"{module}/MODULE.md 为 {actual} 字节，超出 {budget} 字节预算 {actual - budget} 字节。" +
+                               "默认预算 8192 字节；确需更大请在 ModuleEntryByteBudgetExceptions 显式登记实测值加约 4% 余量，" +
+                               "不要为了变绿而抬预算，把内容下沉到 reference/。");
+                }
+            }
+
+            AssertNoIssues(issues, "模块入口超出字节预算（口径：LF 归一化 UTF-8，全文）");
         }
 
         /// <summary>
@@ -931,6 +1107,41 @@ namespace UnitySkills.Tests.Core
                 codeParams.ContainsKey("items") &&
                 docParams.ContainsKey("items");
 
+            SkillActionAttribute actionAttr = null;
+            HashSet<string> actionAllowed = null;
+            HashSet<string> actionRequired = null;
+            if (!string.IsNullOrEmpty(docSkill.Action) && codeSkill.Actions.TryGetValue(docSkill.Action, out actionAttr))
+            {
+                actionRequired = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "action" };
+                if (actionAttr.RequiredParams != null)
+                {
+                    foreach (var r in actionAttr.RequiredParams)
+                        actionRequired.Add(r);
+                }
+                if (actionAttr.RequiresInput != null)
+                {
+                    foreach (var r in actionAttr.RequiresInput)
+                        actionRequired.Add(r);
+                }
+
+                if ((actionAttr.Params != null && actionAttr.Params.Length > 0) ||
+                    (actionAttr.RequiredParams != null && actionAttr.RequiredParams.Length > 0) ||
+                    (codeSkill.Attribute.SharedParams != null && codeSkill.Attribute.SharedParams.Length > 0))
+                {
+                    actionAllowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "action" };
+                    if (codeSkill.Attribute.SharedParams != null)
+                        foreach (var p in codeSkill.Attribute.SharedParams) actionAllowed.Add(p);
+                    if (actionAttr.Params != null)
+                        foreach (var p in actionAttr.Params) actionAllowed.Add(p);
+                    if (actionAttr.RequiredParams != null)
+                        foreach (var p in actionAttr.RequiredParams) actionAllowed.Add(p);
+                    if (actionAttr.SupportsBatchItems)
+                        actionAllowed.Add("items");
+                }
+            }
+
+            var label = string.IsNullOrEmpty(docSkill.Action) ? skillName : $"{skillName}:{docSkill.Action}";
+
             foreach (var docParam in docParams.Values.OrderBy(x => x.Name, StringComparer.Ordinal))
             {
                 if (isBatchEnvelope && !string.Equals(docParam.Name, "items", StringComparison.Ordinal))
@@ -945,14 +1156,16 @@ namespace UnitySkills.Tests.Core
 
                 if (!codeParams.TryGetValue(docParam.Name, out var codeParam))
                 {
-                    issues.Add($"文档多出参数: `{skillName}.{docParam.Name}` ({docSkill.RelativePath})");
+                    issues.Add($"文档多出参数: `{label}.{docParam.Name}` ({docSkill.RelativePath})");
                     continue;
                 }
 
-                // Type/Required comparison is enabled for table rows only: bullet and inline-list rows cannot
-                // express "optional" (TryParseBulletParameterRow hard-codes Required=true; the inline backtick
-                // list hard-codes both Type="" and Required=true), so comparing them here would just report the
-                // format's own inability to say "optional", not a real documentation error.
+                if (actionAllowed != null && !actionAllowed.Contains(docParam.Name))
+                {
+                    issues.Add($"文档多出参数: `{label}.{docParam.Name}` 不在该 action 允许参数集中 ({docSkill.RelativePath})");
+                    continue;
+                }
+
                 if (docParam.Source != DocParameterSource.Table)
                 {
                     continue;
@@ -960,15 +1173,18 @@ namespace UnitySkills.Tests.Core
 
                 if (!string.IsNullOrEmpty(docParam.Type) && !TypesMatch(docParam.Type, codeParam.Type))
                 {
-                    issues.Add($"参数类型不符: `{skillName}.{docParam.Name}` 文档写 `{docParam.Type}`，代码是 `{codeParam.Type}` ({docSkill.RelativePath})");
+                    issues.Add($"参数类型不符: `{label}.{docParam.Name}` 文档写 `{docParam.Type}`，代码是 `{codeParam.Type}` ({docSkill.RelativePath})");
                 }
 
-                if (docParam.Required != codeParam.Required)
+                bool expectedRequired = actionRequired != null
+                    ? actionRequired.Contains(docParam.Name)
+                    : codeParam.Required;
+
+                if (docParam.Required != expectedRequired)
                 {
-                    issues.Add($"参数必填标记不符: `{skillName}.{docParam.Name}` 文档写 Required={docParam.Required}，代码是 Required={codeParam.Required} ({docSkill.RelativePath})");
+                    issues.Add($"参数必填标记不符: `{label}.{docParam.Name}` 文档写 Required={docParam.Required}，代码是 Required={expectedRequired} ({docSkill.RelativePath})");
                 }
             }
-
         }
 
         /// <summary>All real categories; Uncategorized is the "not set" sentinel and never owns a module.</summary>
@@ -1016,7 +1232,7 @@ namespace UnitySkills.Tests.Core
             var actualCrossModule = new HashSet<string>(StringComparer.Ordinal);
 
             foreach (var group in docSkills
-                         .GroupBy(doc => doc.Name, StringComparer.Ordinal)
+                         .GroupBy(doc => string.IsNullOrEmpty(doc.Action) ? doc.Name : $"{doc.Name}:{doc.Action}", StringComparer.Ordinal)
                          .OrderBy(group => group.Key, StringComparer.Ordinal))
             {
                 var occurrences = group
@@ -1146,7 +1362,7 @@ namespace UnitySkills.Tests.Core
                     .OrderBy(x => x, StringComparer.Ordinal));
             }
 
-            var indexDoc = Path.Combine(docsRoot, "SKILL.md");
+            var indexDoc = Path.Combine(docsRoot, "INDEX.md");
             if (File.Exists(indexDoc))
             {
                 sources.Add(indexDoc);
@@ -1304,7 +1520,7 @@ namespace UnitySkills.Tests.Core
                     continue;
                 }
 
-                var skillDocPath = Path.Combine(moduleDir, "SKILL.md");
+                var skillDocPath = Path.Combine(moduleDir, "MODULE.md");
                 if (!File.Exists(skillDocPath))
                 {
                     continue;
@@ -1315,14 +1531,14 @@ namespace UnitySkills.Tests.Core
                 {
                     if (content.IndexOf(retired, StringComparison.OrdinalIgnoreCase) >= 0)
                     {
-                        issues.Add($"残留 {retired.Substring(3)}: {moduleName}/SKILL.md");
+                        issues.Add($"残留 {retired.Substring(3)}: {moduleName}/MODULE.md");
                     }
                 }
 
                 // The entry's one-line schema pointer replaced the per-module Exact Signatures closer.
                 if (content.IndexOf("/skills/schema", StringComparison.OrdinalIgnoreCase) < 0)
                 {
-                    issues.Add($"缺少 schema-first 指引（入口需指向 GET /skills/schema）: {moduleName}/SKILL.md");
+                    issues.Add($"缺少 schema-first 指引（入口需指向 GET /skills/schema）: {moduleName}/MODULE.md");
                 }
             }
         }
@@ -1384,11 +1600,21 @@ namespace UnitySkills.Tests.Core
                         })
                         .ToDictionary(x => x.Name, x => x, StringComparer.Ordinal);
 
+                    var actionAttrs = method.GetCustomAttributes<SkillActionAttribute>().ToArray();
+                    var actionsByName = new Dictionary<string, SkillActionAttribute>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var actionAttr in actionAttrs)
+                    {
+                        if (!string.IsNullOrWhiteSpace(actionAttr.Action))
+                            actionsByName[actionAttr.Action] = actionAttr;
+                    }
+
                     result[attr.Name] = new CodeSkill
                     {
                         Name = attr.Name,
                         Method = method,
                         Attribute = attr,
+                        ActionAttributes = actionAttrs,
+                        Actions = actionsByName,
                         Parameters = parameters
                     };
                 }
@@ -1428,7 +1654,7 @@ namespace UnitySkills.Tests.Core
         /// <summary>
         /// Every `### skill_name` section in every `*.md` of a REST module (<see cref="EnumerateModuleDocs"/>: the files
         /// directly inside the module directory plus its reference/ sub-directory, one level deep), so detail moving out
-        /// of the entry SKILL.md keeps its parameter tables, batch item lists and ghost-name checks under the same
+        /// of the entry MODULE.md keeps its parameter tables, batch item lists and ghost-name checks under the same
         /// scrutiny.
         ///
         /// Occurrences are returned as a list rather than keyed by skill name, because "the same skill documented
@@ -1441,6 +1667,7 @@ namespace UnitySkills.Tests.Core
 
             var result = new List<DocSkill>();
 
+            var codeSkills = LoadCodeSkills();
             foreach (var moduleDir in Directory.GetDirectories(docsRoot).OrderBy(x => x, StringComparer.Ordinal))
             {
                 var moduleName = Path.GetFileName(moduleDir);
@@ -1451,21 +1678,23 @@ namespace UnitySkills.Tests.Core
 
                 foreach (var docPath in EnumerateModuleDocs(moduleDir))
                 {
-                    result.AddRange(ParseDocumentedSkills(docPath, moduleName, moduleDir));
+                    result.AddRange(ParseDocumentedSkills(docPath, moduleName, moduleDir, codeSkills));
                 }
             }
 
             return result;
         }
 
-        private static List<DocSkill> ParseDocumentedSkills(string skillDocPath, string moduleName, string moduleDir)
+        private static List<DocSkill> ParseDocumentedSkills(
+            string skillDocPath, string moduleName, string moduleDir,
+            Dictionary<string, CodeSkill> codeSkills = null)
         {
             var result = new List<DocSkill>();
             var moduleFile = skillDocPath.StartsWith(moduleDir, StringComparison.Ordinal)
                 ? skillDocPath.Substring(moduleDir.Length).TrimStart(Path.DirectorySeparatorChar, '/').Replace(Path.DirectorySeparatorChar, '/')
                 : Path.GetFileName(skillDocPath);
             var lines = File.ReadAllLines(skillDocPath);
-
+            codeSkills = codeSkills ?? LoadCodeSkills();
             for (var i = 0; i < lines.Length; i++)
             {
                 var match = SkillHeadingRegex.Match(lines[i]);
@@ -1474,18 +1703,37 @@ namespace UnitySkills.Tests.Core
                     continue;
                 }
 
-                var skillName = match.Groups["name"].Value;
+                var rawName = match.Groups["name"].Value;
+                string skillName = rawName;
+                string explicitAction = null;
+                int colonIdx = rawName.IndexOf(':');
+                if (colonIdx > 0)
+                {
+                    skillName = rawName.Substring(0, colonIdx);
+                    explicitAction = rawName.Substring(colonIdx + 1);
+                }
+
                 var parameters = new Dictionary<string, DocParameter>(StringComparer.Ordinal);
                 var parsedParameterBlock = false;
+                var h4Indices = new List<int>();
+                var sectionEnd = lines.Length;
 
                 for (var j = i + 1; j < lines.Length; j++)
                 {
-                    if (lines[j].StartsWith("### ", StringComparison.Ordinal))
+                    if (lines[j].StartsWith("### ", StringComparison.Ordinal) ||
+                        lines[j].StartsWith("## ", StringComparison.Ordinal))
                     {
+                        sectionEnd = j;
                         break;
                     }
 
-                    if (!parsedParameterBlock)
+                    if (explicitAction == null && lines[j].StartsWith("#### ", StringComparison.Ordinal))
+                    {
+                        h4Indices.Add(j);
+                        continue;
+                    }
+
+                    if (!parsedParameterBlock && h4Indices.Count == 0)
                     {
                         var tableEndIndex = TryParseParameterTable(lines, j, parameters);
                         if (tableEndIndex >= j)
@@ -1507,12 +1755,50 @@ namespace UnitySkills.Tests.Core
                 result.Add(new DocSkill
                 {
                     Name = skillName,
+                    Action = explicitAction,
                     Module = moduleName,
                     ModuleFile = moduleFile,
                     FilePath = skillDocPath,
                     Line = i + 1,
                     Parameters = parameters
                 });
+
+                bool hasCodeActions = codeSkills.TryGetValue(skillName, out var cs) && cs.Actions.Count > 0;
+                for (var h = 0; h < h4Indices.Count; h++)
+                {
+                    var startLine = h4Indices[h];
+                    var h4Match = ActionSubHeadingRegex.Match(lines[startLine]);
+                    if (!h4Match.Success) continue;
+
+                    var prefixSkill = h4Match.Groups["skill"].Value;
+                    var actName = h4Match.Groups["action"].Value;
+                    if (string.IsNullOrEmpty(prefixSkill) && !hasCodeActions) continue;
+
+                    var subEnd = h + 1 < h4Indices.Count ? h4Indices[h + 1] : sectionEnd;
+                    var subParams = new Dictionary<string, DocParameter>(StringComparer.Ordinal);
+                    var subParsed = false;
+                    for (var k = startLine + 1; k < subEnd; k++)
+                    {
+                        if (!subParsed)
+                        {
+                            var tableEnd = TryParseParameterTable(lines, k, subParams);
+                            if (tableEnd >= k) { k = tableEnd; subParsed = true; continue; }
+                            var inlineEnd = TryParseInlineParameters(lines, k, subParams);
+                            if (inlineEnd >= k) { k = inlineEnd; subParsed = true; }
+                        }
+                    }
+
+                    result.Add(new DocSkill
+                    {
+                        Name = string.IsNullOrEmpty(prefixSkill) ? skillName : prefixSkill,
+                        Action = actName,
+                        Module = moduleName,
+                        ModuleFile = moduleFile,
+                        FilePath = skillDocPath,
+                        Line = startLine + 1,
+                        Parameters = subParams
+                    });
+                }
             }
 
             return result;
@@ -1525,6 +1811,12 @@ namespace UnitySkills.Tests.Core
             {
                 return -1;
             }
+
+            var header = line.Trim('|').Split('|').Select(cell => cell.Trim()).ToArray();
+            if (header.Length < 3 || !header[0].Equals("Parameter", StringComparison.OrdinalIgnoreCase) ||
+                !header[1].Equals("Type", StringComparison.OrdinalIgnoreCase) ||
+                !header[2].Equals("Required", StringComparison.OrdinalIgnoreCase))
+                return -1;
 
             var parsedAny = false;
             var endIndex = startIndex;
@@ -1856,14 +2148,17 @@ namespace UnitySkills.Tests.Core
             public string Name;
             public MethodInfo Method;
             public UnitySkillAttribute Attribute;
+            public SkillActionAttribute[] ActionAttributes;
+            public Dictionary<string, SkillActionAttribute> Actions;
             public Dictionary<string, CodeParameter> Parameters;
         }
 
         private sealed class DocSkill
         {
             public string Name;
+            public string Action;
             public string Module;
-            /// <summary>Path inside the module directory: `SKILL.md` or `reference/&lt;skill_name&gt;.md`.</summary>
+            /// <summary>Path inside the module directory: `MODULE.md` or `reference/&lt;skill_name&gt;.md`.</summary>
             public string ModuleFile;
             public string FilePath;
             public int Line;

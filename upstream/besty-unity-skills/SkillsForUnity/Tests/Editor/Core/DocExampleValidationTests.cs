@@ -42,7 +42,7 @@ namespace UnitySkills.Tests.Core
         private const string BatchStepSource = "batch step";
         private const string UrlSource = "/skill/ URL";
 
-        private const string SkillNamePattern = @"[a-z][a-z0-9]*(?:_[a-z0-9]+)+";
+        private const string SkillNamePattern = @"[a-z][a-z0-9]*(?:_[a-z0-9]+)*";
 
         private static readonly Regex QuickReferenceCallRegex =
             new Regex(@"`(?<skill>" + SkillNamePattern + @")\s*\{(?<keys>[^}`]*)\}`", RegexOptions.Compiled);
@@ -78,18 +78,21 @@ namespace UnitySkills.Tests.Core
 
             var examples = new List<DocExample>();
             var unparsed = new List<string>();
+            var issues = new List<string>();
+            int actionRows = 0;
             foreach (var path in Directory.GetFiles(root, "*.md", SearchOption.AllDirectories).OrderBy(p => p, StringComparer.Ordinal))
             {
                 var relative = path.Substring(root.Length).TrimStart('/', '\\').Replace('\\', '/');
                 var text = File.ReadAllText(path).Replace("\r\n", "\n");
                 examples.AddRange(DocExampleExtractor.Extract(relative, text, relative == "SKILL.md", unparsed));
+                if (relative == "SKILL.md")
+                    actionRows = DocExampleExtractor.CheckActionTable(text, issues);
             }
 
             Assert.That(examples, Is.Not.Empty, "No skill call example was found in the docs, so nothing was checked.");
-            Assert.That(examples.Any(e => e.File == "SKILL.md" && e.Source == QuickReferenceSource), Is.True,
+            Assert.That(actionRows > 0 || examples.Any(e => e.File == "SKILL.md" && e.Source == QuickReferenceSource), Is.True,
                 "The root SKILL.md quick-reference table yielded no call; its row format changed and the table is no longer checked.");
 
-            var issues = new List<string>();
             var validationFallbacks = new List<string>();
             var unresolvedItemTypes = new SortedSet<string>(StringComparer.Ordinal);
             int itemExamples = 0, itemExamplesChecked = 0;
@@ -143,7 +146,8 @@ namespace UnitySkills.Tests.Core
             var bySource = string.Join(", ", examples.GroupBy(e => e.Source).OrderBy(g => g.Key, StringComparer.Ordinal)
                 .Select(g => $"{g.Key} {g.Count()}"));
             var notes = new StringBuilder()
-                .AppendLine($"Checked {examples.Count} examples ({bySource}); items checked in {itemExamplesChecked}/{itemExamples} batch examples.");
+                .AppendLine($"Checked {examples.Count} examples ({bySource}) and {actionRows} action-table rows. " +
+                            $"Items checked in {itemExamplesChecked}/{itemExamples} batch examples.");
             if (unresolvedItemTypes.Count > 0)
                 notes.AppendLine("Item keys not checked (no BatchExecutor.Execute<T> in the skill): " + string.Join(", ", unresolvedItemTypes));
             if (unparsed.Count > 0)
@@ -155,6 +159,23 @@ namespace UnitySkills.Tests.Core
             if (issues.Count > 0)
                 Assert.Fail("Doc examples that cannot run as written (fix the example, not the skill):\n" +
                             string.Join("\n", issues) + "\n\n" + notes);
+        }
+
+        [Test]
+        public void ActionTable_ChecksEverySelectorAndFieldAgainstTheListedActions()
+        {
+            const string sample = "| Action | Fields |\n|---|---|\n" +
+                "| `gameobject:create` | `name, rotX/Y/Z`, `space=\"world\"`, returns `entityId`. |\n" +
+                "| `material:create`, `material:assign` | `savePath` and `materialPath`. |\n" +
+                "| `component:get` | `componentType`, `includeChildren=True`, result `properties`, `bogusField`. |\n" +
+                "| `scene:save`, `scene:no_such_action` | With no arguments. |\n" +
+                "| `gameobject:get_info` | `primitiveType` |\n";
+            var issues = new List<string>();
+            Assert.That(DocExampleExtractor.CheckActionTable(sample, issues), Is.EqualTo(5));
+            Assert.That(issues, Has.Count.EqualTo(3), string.Join("\n", issues));
+            Assert.That(issues[0], Does.Contain("bogusField"));
+            Assert.That(issues[1], Does.Contain("scene:no_such_action"));
+            Assert.That(issues[2], Does.Contain("primitiveType"));
         }
 
         [Test]
@@ -201,14 +222,17 @@ namespace UnitySkills.Tests.Core
             Assert.That(unparsed, Is.Empty, string.Join("; ", unparsed));
         }
 
-        [TestCase("gameobject_create_batch", "BatchCreateItem")]
-        [TestCase("component_set_property_batch", "BatchSetPropertyItem")]
-        [TestCase("material_set_colors_batch", "BatchColorItem")]
-        public void BatchItemType_IsTheExecuteTypeArgument(string skillName, string expectedType)
+        [TestCase("light:configure", nameof(LightSkills.LightSetPropertiesBatch), "BatchLightPropsItem")]
+        [TestCase("asset:move", "MoveBatch", "BatchMoveItem")]
+        [TestCase("ui:create", nameof(UISkills.UICreateBatch), "BatchUIItem")]
+        public void BatchItemType_IsTheExecuteTypeArgument(string key, string handler, string expectedType)
         {
-            Assume.That(SkillRouter.TryGetSkill(skillName, out var skill), Is.True, $"{skillName} is not registered.");
-
-            Assert.That(BatchItemTypeResolver.Resolve(skill.Method)?.Name, Is.EqualTo(expectedType));
+            Assert.That(SkillRouter.TryResolvePermissionKey(key, out var skill, out var action), Is.True, key);
+            Assert.That(action.SupportsBatchItems, Is.True, key);
+            var method = skill.Method.DeclaringType.GetMethod(handler,
+                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            Assert.That(method, Is.Not.Null, handler);
+            Assert.That(BatchItemTypeResolver.Resolve(method)?.Name, Is.EqualTo(expectedType));
         }
 
         /// <summary>
@@ -296,6 +320,55 @@ namespace UnitySkills.Tests.Core
 
         private static class DocExampleExtractor
         {
+            // Action tables name input and read-back fields together. A row can describe related actions.
+            public static int CheckActionTable(string text, List<string> issues)
+            {
+                var lines = text.Split('\n');
+                bool inTable = false;
+                int rows = 0;
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = lines[i].Trim();
+                    if (!line.StartsWith("|", StringComparison.Ordinal))
+                    {
+                        inTable = false;
+                        continue;
+                    }
+                    var cells = line.Trim('|').Split(new[] { '|' }, 2);
+                    if (cells.Length != 2)
+                        continue;
+                    if (cells[0].Trim() == "Action" && cells[1].Trim() == "Fields")
+                    {
+                        inTable = true;
+                        continue;
+                    }
+                    if (!inTable || Regex.IsMatch(cells[0], @"^[\s:\-]+$"))
+                        continue;
+
+                    rows++;
+                    string location = $"SKILL.md:{i + 1}";
+                    var fields = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (string cell in cells[0].Split(','))
+                    {
+                        string selector = cell.Trim().Trim('`');
+                        if (!SkillRouter.TryResolvePermissionKey(selector, out _, out var action) || action == null)
+                        {
+                            issues.Add($"{location}: unknown action `{selector}`.");
+                            continue;
+                        }
+                        fields.UnionWith(action.AllowedParameterSet);
+                        fields.UnionWith(action.Outputs ?? Array.Empty<string>());
+                    }
+                    foreach (Match span in Regex.Matches(cells[1], @"`(?<field>[a-zA-Z_]\w*[^\r\n`]*)`"))
+                    {
+                        foreach (var field in ReadQuickReferenceEntries(span.Groups["field"].Value))
+                            if (!fields.Contains(field.Key))
+                                issues.Add($"{location}: the listed actions have no parameter or output `{field.Key}`.");
+                    }
+                }
+                return rows;
+            }
+
             public static List<DocExample> Extract(string file, string text, bool isRootDoc, List<string> unparsed)
             {
                 var lineStarts = LineStarts(text);
@@ -328,30 +401,41 @@ namespace UnitySkills.Tests.Core
                     foreach (Match match in QuickReferenceCallRegex.Matches(row))
                     {
                         var args = new JObject();
-                        foreach (var key in ReadQuickReferenceKeys(match.Groups["keys"].Value))
-                            args[key] = JValue.CreateNull();
+                        foreach (var kv in ReadQuickReferenceEntries(match.Groups["keys"].Value))
+                            args[kv.Key] = kv.Value != null ? (JToken)new JValue(kv.Value) : JValue.CreateNull();
                         add(start + match.Index, match.Groups["skill"].Value, args, QuickReferenceSource);
                     }
                 }
             }
 
-            /// <summary>Comma-separated names; <c>posX/Y/Z</c> expands to posX, posY, posZ and <c>r/g/b</c> to r, g, b.</summary>
-            private static IEnumerable<string> ReadQuickReferenceKeys(string keys)
+            /// <summary>Comma-separated names; preserves literal action:"foo" value so multi-action ValidateParameters resolves the right action; expands posX/Y/Z and r/g/b.</summary>
+            private static IEnumerable<KeyValuePair<string, string>> ReadQuickReferenceEntries(string keys)
             {
                 foreach (var raw in keys.Split(','))
                 {
-                    var key = raw.Split(':', '=')[0].Trim().Trim('"', '\'');
+                    var trimmed = raw.Trim();
+                    string literalAction = null;
+                    int sepIdx = trimmed.IndexOfAny(new[] { ':', '=' });
+                    var keyPart = sepIdx >= 0 ? trimmed.Substring(0, sepIdx) : trimmed;
+                    var key = keyPart.Trim().Trim('"', '\'');
                     if (key.Length == 0 || key.StartsWith("...", StringComparison.Ordinal) || key[0] == '\u2026' || key[0] == '<')
                         continue;
 
+                    if (sepIdx >= 0 && string.Equals(key, "action", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var val = trimmed.Substring(sepIdx + 1).Trim().Trim('"', '\'');
+                        if (val.Length > 0 && Regex.IsMatch(val, @"^[a-z][a-z0-9_]*$"))
+                            literalAction = val;
+                    }
+
                     var parts = key.Split('/');
                     var stem = parts[0].Trim();
-                    yield return stem;
+                    yield return new KeyValuePair<string, string>(stem, literalAction);
                     for (int i = 1; i < parts.Length; i++)
                     {
                         var part = parts[i].Trim();
                         bool axis = part.Length == 1 && char.IsUpper(part[0]) && stem.Length > 1 && char.IsUpper(stem[stem.Length - 1]);
-                        yield return axis ? stem.Substring(0, stem.Length - 1) + part : part;
+                        yield return new KeyValuePair<string, string>(axis ? stem.Substring(0, stem.Length - 1) + part : part, null);
                     }
                 }
             }

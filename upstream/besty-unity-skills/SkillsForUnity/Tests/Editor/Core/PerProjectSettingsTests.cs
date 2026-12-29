@@ -128,7 +128,7 @@ namespace UnitySkills.Tests.Core
         }
 
         [Test]
-        public void OperatingModeAndPanelApproval_ArePerProject_AndRaiseOnChanged()
+        public void OperatingMode_IsPerProject_AndPanelApprovalIsAlwaysRequired()
         {
             Open("A");
             int modeEvents = 0;
@@ -147,7 +147,7 @@ namespace UnitySkills.Tests.Core
 
             Open("B");
             Assert.That(SkillsModeManager.CurrentMode, Is.EqualTo(SkillsOperatingMode.Auto), "fresh-install default");
-            Assert.That(SkillsModeManager.PanelApprovalRequired, Is.False);
+            Assert.That(SkillsModeManager.PanelApprovalRequired, Is.True);
 
             Open("A");
             Assert.That(SkillsModeManager.CurrentMode, Is.EqualTo(SkillsOperatingMode.Approval));
@@ -320,7 +320,8 @@ namespace UnitySkills.Tests.Core
             {
                 "UnitySkills_SurfaceProfile", "UnitySkills_GuideMode", "UnitySkills_SummaryAutoTruncate",
                 "UnitySkills_SummaryPageSize", "UnitySkills_OperatingMode", "UnitySkills_PanelApprovalRequired",
-                "UnitySkills_AllowlistSkills", "UnitySkills_AllowlistMigratedFromGranted", "UnitySkills_GrantedSkills",
+                "UnitySkills_AllowlistSkills", "UnitySkills_AllowlistActionPermissions", "UnitySkills_AllowlistMigratedFromGranted",
+                "UnitySkills_GrantedSkills",
                 "UnitySkills_RequireConfirmation", "UnitySkills_PreferredPort", "UnitySkills_RequestTimeoutMinutes",
                 "UnitySkills_TelemetryEnabled", "UnitySkills_AutoInstallPackagesOnStartup", "UnitySkills_EvalPanelConfig",
                 EvaluationModeGuard.PrefKey,
@@ -357,7 +358,7 @@ namespace UnitySkills.Tests.Core
             Assert.That(values.Properties().Select(p => p.Name), Is.SupersetOf(new[]
             {
                 "UnitySkills_SurfaceProfile", "UnitySkills_SummaryAutoTruncate", "UnitySkills_SummaryPageSize",
-                "UnitySkills_OperatingMode", "UnitySkills_PanelApprovalRequired", "UnitySkills_AllowlistSkills",
+                "UnitySkills_OperatingMode", "UnitySkills_PanelApprovalRequired", "UnitySkills_AllowlistActionPermissions",
                 "UnitySkills_RequireConfirmation", "UnitySkills_PreferredPort", "UnitySkills_RequestTimeoutMinutes",
                 "UnitySkills_TelemetryEnabled", "UnitySkills_AutoInstallPackagesOnStartup", "UnitySkills_EvalPanelConfig",
                 "UnitySkills.Workflow.Enabled", "UnitySkills.Workflow.CapacityMB", "UnitySkills.Workflow.MaxAgeDays",

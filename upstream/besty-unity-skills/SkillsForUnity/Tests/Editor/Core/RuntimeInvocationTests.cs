@@ -54,14 +54,73 @@ namespace UnitySkills.Tests.Core
             new ComponentInvocationService.Request { componentType = typeof(InvocationFixture).AssemblyQualifiedName,
                 methodName = method, isStatic = true, executionMode = "edit", arguments = arguments, parameterTypes = parameterTypes };
 
-        private BatchJobRecord Start(ComponentInvocationService.Request request)
+        private BatchJobRecord Start(ComponentInvocationService.Request request) =>
+            TrackJob(JObject.FromObject(ComponentInvocationService.Start(request)));
+
+        private BatchJobRecord TrackJob(JToken response)
         {
-            var response = JObject.FromObject(ComponentInvocationService.Start(request));
             Assert.That(response["error"], Is.Null, response.ToString());
             var id = response.Value<string>("jobId");
             Assert.That(id, Is.Not.Empty);
             _jobs.Add(id);
             return AsyncJobService.Get(id);
+        }
+
+        [TestCase("[7]", 7)]
+        [TestCase("\"[7]\"", 7)]
+        [TestCase(null, 23)]
+        public void RouterPreviewsAndInvokesWithNativeEncodedOrOmittedArguments(string argumentJson, int expected)
+        {
+            using var prefs = ProjectPrefsTestScope.InMemory();
+            SkillsModeManager.CurrentMode = SkillsOperatingMode.Bypass;
+            var args = new JObject
+            {
+                ["action"] = "invoke", ["componentType"] = typeof(InvocationFixture).AssemblyQualifiedName,
+                ["methodName"] = nameof(InvocationFixture.Optional), ["isStatic"] = true, ["executionMode"] = "edit"
+            };
+            if (argumentJson != null)
+                args["arguments"] = JToken.Parse(argumentJson);
+
+            var json = args.ToString(Formatting.None);
+            var preview = JObject.Parse(SkillRouter.DryRun("component", json));
+            Assert.That(preview.Value<bool>("valid"), Is.True, preview.ToString());
+            Assert.That(InvocationFixture.Calls, Is.Zero);
+
+            var response = JObject.Parse(SkillRouter.Execute("component", json));
+            Assert.That(response.Value<string>("status"), Is.EqualTo("success"), response.ToString());
+            var job = TrackJob(response["result"]);
+            AsyncJobService.Pump(job.jobId);
+            Assert.That(job.status, Is.EqualTo("completed"), job.error);
+            Assert.That(((JToken)job.resultData["returnValue"]).Value<int>(), Is.EqualTo(expected));
+            Assert.That(InvocationFixture.Calls, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void RouterPreviewsAndInvokesBatchWithNativeArgumentAndTypeArrays()
+        {
+            using var prefs = ProjectPrefsTestScope.InMemory();
+            SkillsModeManager.CurrentMode = SkillsOperatingMode.Bypass;
+            var args = new JObject
+            {
+                ["action"] = "invoke",
+                ["items"] = new JArray(new JObject
+                {
+                    ["componentType"] = typeof(InvocationFixture).AssemblyQualifiedName,
+                    ["methodName"] = nameof(InvocationFixture.Echo), ["isStatic"] = true, ["executionMode"] = "edit",
+                    ["arguments"] = new JArray(17), ["parameterTypes"] = new JArray("System.Int32"),
+                    ["genericTypeArguments"] = new JArray("System.Int32")
+                })
+            };
+            var json = args.ToString(Formatting.None);
+            var preview = JObject.Parse(SkillRouter.DryRun("component", json));
+            Assert.That(preview.Value<bool>("valid"), Is.True, preview.ToString());
+
+            var response = JObject.Parse(SkillRouter.Execute("component", json));
+            Assert.That(response.Value<string>("status"), Is.EqualTo("success"), response.ToString());
+            var job = TrackJob(response["result"]["results"][0]);
+            AsyncJobService.Pump(job.jobId);
+            Assert.That(job.status, Is.EqualTo("completed"), job.error);
+            Assert.That(((JToken)job.resultData["returnValue"]).Value<int>(), Is.EqualTo(17));
         }
 
         [Test]
@@ -368,12 +427,15 @@ namespace UnitySkills.Tests.Core
         [Test]
         public void HighRiskMetadataIsExplicitWithoutExecutingGuards()
         {
-            foreach (var name in new[] { "component_invoke_method", "component_invoke_method_batch", "editor_run_scenario" })
-            {
-                Assert.That(SkillRouter.TryGetSkill(name, out var skill), Is.True);
-                Assert.That(skill.RiskLevel, Is.EqualTo("high"));
-                Assert.That(skill.ReadOnly, Is.False);
-            }
+            Assert.That(SkillRouter.TryGetSkill("component", out var component), Is.True);
+            Assert.That(component.TryGetAction("invoke", out var invoke), Is.True);
+            Assert.That(invoke.RiskLevel, Is.EqualTo("high"));
+            Assert.That(invoke.ReadOnly, Is.False);
+            Assert.That(invoke.SupportsBatchItems, Is.True);
+
+            Assert.That(SkillRouter.TryResolvePermissionKey("play_scenario:run", out _, out var scenario), Is.True);
+            Assert.That(scenario.RiskLevel, Is.EqualTo("high"));
+            Assert.That(scenario.ReadOnly, Is.False);
         }
 
         internal sealed class UnsafeResultFixture

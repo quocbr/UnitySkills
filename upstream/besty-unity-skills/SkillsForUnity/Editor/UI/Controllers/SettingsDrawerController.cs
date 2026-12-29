@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
@@ -12,7 +12,7 @@ namespace UnitySkills
     /// Hosts (in order): Permissions / Server / Runtime / Statistics.
     /// Permissions is first so users see it on opening the drawer.
     /// </summary>
-    public class SettingsDrawerController
+    public partial class SettingsDrawerController
     {
         private const string DrawerUxmlPath = "Packages/com.besty.unity-skills/Editor/UI/Tabs/SettingsDrawer.uxml";
 
@@ -117,6 +117,10 @@ namespace UnitySkills
         private IntegerField    _keepaliveField;
         private Label           _keepaliveUnit;
         private Label           _keepaliveHint;
+        private Toggle          _backgroundKeepAliveToggle;
+        private Label           _backgroundKeepAliveHint;
+        private Toggle          _externalScriptWatcherToggle;
+        private Label           _externalScriptWatcherHint;
 
         // Runtime group
         private Label         _runtimeGroupTitle;
@@ -132,6 +136,9 @@ namespace UnitySkills
         private Toggle        _telemetryToggle;
         private Label         _telemetryLabel;
         private Label         _telemetryHint;
+        private Toggle        _testablesToggle;
+        private Label         _testablesLabel;
+        private Label         _testablesHint;
         // Stats group
         private Label  _statsGroupTitle;
         private Label  _statsHint;
@@ -187,6 +194,7 @@ namespace UnitySkills
             SkillTelemetryService.OnChanged -= SyncTabVisibilityUi;
             DryRunPolicyService.OnChanged -= RefreshDryRunPolicyUi;
             VersionCheckService.CheckCompleted -= OnStableCheckCompleted;
+            EditorBackgroundKeepAlive.OnChanged -= SyncSettingSwitches;
         }
 
         private void OnRootDetached(DetachFromPanelEvent _)
@@ -269,6 +277,10 @@ namespace UnitySkills
             _keepaliveField   = _drawerContainer.Q<IntegerField>("keepalive-field");
             _keepaliveUnit    = _drawerContainer.Q<Label>("keepalive-unit");
             _keepaliveHint    = _drawerContainer.Q<Label>("keepalive-hint");
+            _backgroundKeepAliveToggle = _drawerContainer.Q<Toggle>("background-keepalive-toggle");
+            _backgroundKeepAliveHint   = _drawerContainer.Q<Label>("background-keepalive-hint");
+            _externalScriptWatcherToggle = _drawerContainer.Q<Toggle>("external-script-watcher-toggle");
+            _externalScriptWatcherHint = _drawerContainer.Q<Label>("external-script-watcher-hint");
 
             _runtimeGroupTitle = _drawerContainer.Q<Label>("group-runtime-title");
             _loglevelLabel     = _drawerContainer.Q<Label>("loglevel-label");
@@ -283,6 +295,9 @@ namespace UnitySkills
             _telemetryToggle   = _drawerContainer.Q<Toggle>("telemetry-toggle");
             _telemetryLabel    = _drawerContainer.Q<Label>("telemetry-label");
             _telemetryHint     = _drawerContainer.Q<Label>("telemetry-hint");
+            _testablesToggle   = _drawerContainer.Q<Toggle>("testables-toggle");
+            _testablesLabel    = _drawerContainer.Q<Label>("testables-label");
+            _testablesHint     = _drawerContainer.Q<Label>("testables-hint");
             _statsGroupTitle = _drawerContainer.Q<Label>("group-stats-title");
             _statsHint       = _drawerContainer.Q<Label>("stats-hint");
             _statsResetBtn   = _drawerContainer.Q<Button>("stats-reset-btn");
@@ -402,6 +417,17 @@ namespace UnitySkills
                         SkillsHttpServer.KeepAliveIntervalSeconds = evt.newValue;
                 });
 
+            if (_backgroundKeepAliveToggle != null)
+                _backgroundKeepAliveToggle.RegisterValueChangedCallback(evt =>
+                {
+                    if (evt.newValue != EditorBackgroundKeepAlive.Enabled)
+                        EditorBackgroundKeepAlive.Enabled = evt.newValue;
+                });
+            EditorBackgroundKeepAlive.OnChanged += SyncSettingSwitches;
+
+            _externalScriptWatcherToggle?.RegisterValueChangedCallback(evt =>
+                ExternalScriptWatcherService.WatcherEnabled = evt.newValue);
+
             if (_logDropdown != null)
                 _logDropdown.RegisterValueChangedCallback(evt =>
                 {
@@ -420,12 +446,24 @@ namespace UnitySkills
             if (_updateCheckBtn != null)
                 _updateCheckBtn.clicked += OnUpdateCheckClicked;
 
+            // The built-in updater only knows upstream releases, which would overwrite Workbench.
+            if (SkillInstaller.IsWorkbenchPackage)
+                foreach (var name in new[] { "update-notifications-row", "update-notifications-hint", "update-check-row", "update-check-status" })
+                    _drawerContainer.Q(name).SetVisible(false);
+
             if (_telemetryToggle != null)
                 _telemetryToggle.RegisterValueChangedCallback(evt =>
                 {
                     SkillTelemetryService.Enabled = evt.newValue;
                     SyncSettingSwitches();
                     TabVisibilitySettings.NotifyChanged();
+                });
+
+            if (_testablesToggle != null)
+                _testablesToggle.RegisterValueChangedCallback(evt =>
+                {
+                    PackageManagerHelper.SetExposeTestsInTestRunner(evt.newValue);
+                    SyncSettingSwitches();
                 });
 
             if (_statsResetBtn != null)
@@ -510,6 +548,7 @@ namespace UnitySkills
             _shortcutsController?.Refresh();
             RefreshPermissionsUi();
             SyncTabVisibilityUi();
+            SyncSettingSwitches();
             RefreshLocalization();
             // The binding state may have just changed in UnityCliWindow, so fetch the latest when opening the drawer.
 
@@ -643,6 +682,14 @@ namespace UnitySkills
             if (_keepaliveLabel  != null) _keepaliveLabel.text = SkillsLocalization.Get("drawer_keepalive_label");
             if (_keepaliveUnit   != null) _keepaliveUnit.text  = SkillsLocalization.Get("keepalive_unit");
             if (_keepaliveHint   != null) _keepaliveHint.text  = SkillsLocalization.Get("keepalive_hint");
+            if (_backgroundKeepAliveToggle != null)
+                _backgroundKeepAliveToggle.label = SkillsLocalization.Get("settings_background_keepalive");
+            if (_backgroundKeepAliveHint != null)
+                _backgroundKeepAliveHint.text = SkillsLocalization.Get("settings_background_keepalive_hint");
+            if (_externalScriptWatcherToggle != null)
+                _externalScriptWatcherToggle.label = SkillsLocalization.Get("settings_external_script_watcher");
+            if (_externalScriptWatcherHint != null)
+                _externalScriptWatcherHint.text = SkillsLocalization.Get("settings_external_script_watcher_hint");
 
             if (_loglevelLabel != null) _loglevelLabel.text = SkillsLocalization.Get("drawer_loglevel_label");
             if (_updateNotificationsLabel != null)
@@ -662,6 +709,11 @@ namespace UnitySkills
                 _telemetryLabel.text = SkillsLocalization.Get("drawer_telemetry_label");
             if (_telemetryHint != null)
                 _telemetryHint.text = SkillsLocalization.Get("drawer_telemetry_hint");
+
+            if (_testablesLabel != null)
+                _testablesLabel.text = SkillsLocalization.Get("drawer_testables_label");
+            if (_testablesHint != null)
+                _testablesHint.text = SkillsLocalization.Get("drawer_testables_hint");
 
             if (_statsHint     != null) _statsHint.text     = SkillsLocalization.Get("drawer_stats_hint");
             if (_statsResetBtn != null) _statsResetBtn.text = SkillsLocalization.Get("drawer_reset_stats_btn");
@@ -688,652 +740,26 @@ namespace UnitySkills
 
         private void SyncSettingSwitches()
         {
+            _backgroundKeepAliveToggle?.SetValueWithoutNotify(EditorBackgroundKeepAlive.Enabled);
+            _externalScriptWatcherToggle?.SetValueWithoutNotify(ExternalScriptWatcherService.WatcherEnabled);
             _updateNotificationsToggle?.SetValueWithoutNotify(VersionCheckService.NotificationsEnabled);
             _telemetryToggle?.SetValueWithoutNotify(SkillTelemetryService.Enabled);
+            _testablesToggle?.SetValueWithoutNotify(PackageManagerHelper.IsExposedInTestRunner());
         }
-
-        // ===== Package update check (two-step: check first, then update on a second click) =====
 
         private enum UpdateCheckState { Idle, Checking, Ready, Updating }
 
         private UpdateCheckState _updateCheckState = UpdateCheckState.Idle;
         private PackageManagerHelper.SelfInstallKind _updateCheckKind;
-        private string _updateCheckVersion; // raw latest stable version, null for beta targets
-
-        // Update target and status are held as localization keys (plus, where needed, a verbatim
-        // argument) instead of resolved text, so a language switch can re-resolve both. Storing the
-        // resolved string here is what used to freeze this row in whichever language was active when
-        // the check ran.
-        private string _updateCheckTargetKey;     // key for a localized target, e.g. the beta head
-        private string _updateCheckTargetLiteral; // verbatim target, e.g. "v2.8.2"
-        private string _updateCheckStatusKey;     // null while no status line is shown
-        private string _updateCheckStatusArgKey;  // {0} resolved from another key
-        private string _updateCheckStatusArgText; // {0} taken verbatim (upstream Package Manager text)
-        private string _updateModeHintKey;        // null hides the update-method line
-        private string _updateModeHintArg;        // branch or tag of a git clone, verbatim
-
-        private string UpdateCheckTargetText => _updateCheckTargetKey != null
-            ? SkillsLocalization.Get(_updateCheckTargetKey)
-            : _updateCheckTargetLiteral ?? string.Empty;
-
-        private void OnUpdateCheckClicked()
-        {
-            switch (_updateCheckState)
-            {
-                case UpdateCheckState.Idle:
-                    BeginUpdateCheck();
-                    break;
-                case UpdateCheckState.Ready:
-                    StartSelfUpdate();
-                    break;
-                // Checking / Updating: the button is disabled, so clicks should not arrive here.
-            }
-        }
-
-        private void BeginUpdateCheck()
-        {
-            _updateCheckKind = PackageManagerHelper.DetectSelfInstallKind();
-            if (_updateCheckKind == PackageManagerHelper.SelfInstallKind.Unsupported)
-            {
-                SetUpdateCheckStatus("update_check_unsupported");
-                return;
-            }
-
-            _updateCheckState = UpdateCheckState.Checking;
-            _updateCheckBtn?.SetEnabled(false);
-            SetUpdateCheckStatus("update_check_checking");
-
-            if (_updateCheckKind == PackageManagerHelper.SelfInstallKind.Beta)
-            {
-                VersionCheckService.FetchBetaHeadSha(OnBetaHeadFetched);
-            }
-            else if (_updateCheckKind == PackageManagerHelper.SelfInstallKind.Local)
-            {
-                // A git clone compares commits with its official branch; comparing release numbers would call a beta
-                // clone up to date forever, or downgrade it to the stable archive.
-                LocalSelfUpdateService.Check(OnLocalCheckCompleted);
-            }
-            else
-            {
-                VersionCheckService.CheckCompleted += OnStableCheckCompleted;
-                VersionCheckService.StartCheck(force: true);
-            }
-        }
-
-        private void OnStableCheckCompleted()
-        {
-            VersionCheckService.CheckCompleted -= OnStableCheckCompleted;
-            if (_updateCheckState != UpdateCheckState.Checking) return;
-
-            var release = VersionCheckService.LatestRelease;
-            if (release != null &&
-                VersionCheckService.TryCompareVersions(release.Version, SkillsLogger.Version, out var comparison) &&
-                comparison > 0)
-            {
-                // Manual checks ignore the dismissed banner version on purpose.
-                _updateCheckVersion = release.Version;
-                EnterReadyState(null, "v" + release.Version);
-            }
-            else
-            {
-                EnterIdleState("update_check_latest");
-            }
-        }
-
-        private void OnLocalCheckCompleted(LocalUpdateResult result)
-        {
-            if (_updateCheckState != UpdateCheckState.Checking) return;
-
-            SetUpdateModeHint(result.Probe);
-            switch (result.Outcome)
-            {
-                case LocalUpdateOutcome.UpdateAvailable:
-                    // Git targets are language-neutral literals ("main @ 1a2b3c4", "v2.9.0"); Start ignores the version.
-                    _updateCheckVersion = null;
-                    EnterReadyState(null, result.TargetLabel);
-                    break;
-                case LocalUpdateOutcome.AlreadyUpToDate:
-                    EnterIdleState("update_check_latest");
-                    break;
-                case LocalUpdateOutcome.ReleaseCheckRequired:
-                    VersionCheckService.CheckCompleted += OnStableCheckCompleted;
-                    VersionCheckService.StartCheck(force: true);
-                    break;
-                default:
-                    // Checking only reports; the dialogs belong to an actual update attempt.
-                    EnterIdleState("update_check_failed_fmt", argKey: SelfUpdateFeedback.ReasonKey(result.Outcome));
-                    break;
-            }
-        }
-
-        private void OnLocalUpdateCompleted(LocalUpdateResult result)
-        {
-            if (_updateCheckState != UpdateCheckState.Updating) return;
-
-            if (result.Probe != null) SetUpdateModeHint(result.Probe);
-            switch (result.Outcome)
-            {
-                case LocalUpdateOutcome.Updated:
-                    // The package change triggers a domain reload that tears this UI down anyway.
-                    SetUpdateCheckStatus(SelfUpdateFeedback.DoneStatusKey(result, out var backupPath), argText: backupPath);
-                    break;
-                case LocalUpdateOutcome.AlreadyUpToDate:
-                    EnterIdleState("update_check_latest");
-                    break;
-                case LocalUpdateOutcome.Cancelled:
-                    EnterIdleState("update_check_cancelled");
-                    break;
-                default:
-                    EnterIdleState("update_check_failed_fmt", argKey: SelfUpdateFeedback.ReasonKey(result.Outcome));
-                    SelfUpdateFeedback.ShowRefusalDialog(result);
-                    break;
-            }
-        }
-
-        private void SetUpdateModeHint(LocalUpdateProbe probe)
-        {
-            _updateModeHintKey = SelfUpdateFeedback.ModeHintKey(probe, out _updateModeHintArg);
-            ApplyUpdateModeHint();
-        }
-
-        private void ApplyUpdateModeHint()
-        {
-            if (_updateModeHint == null) return;
-            _updateModeHint.SetVisible(_updateModeHintKey != null);
-            _updateModeHint.text = _updateModeHintKey == null
-                ? string.Empty
-                : _updateModeHintArg == null
-                    ? SkillsLocalization.Get(_updateModeHintKey)
-                    : SkillsLocalization.Get(_updateModeHintKey, _updateModeHintArg);
-        }
-
-        private void OnBetaHeadFetched(string sha)
-        {
-            if (_updateCheckState != UpdateCheckState.Checking) return;
-
-            if (sha == null)
-            {
-                EnterIdleState("update_check_failed_fmt", argKey: "update_check_reason_network");
-                return;
-            }
-
-            // PackageManager stores the full SHA; tolerate short revisions via prefix match.
-            var installed = PackageManagerHelper.GetSelfInstalledRevision();
-            var hasUpdate = string.IsNullOrEmpty(installed) ||
-                !sha.StartsWith(installed, StringComparison.OrdinalIgnoreCase);
-            if (hasUpdate)
-            {
-                _updateCheckVersion = null;
-                EnterReadyState("update_check_beta_target", null);
-            }
-            else
-            {
-                EnterIdleState("update_check_latest");
-            }
-        }
-
-        private void StartSelfUpdate()
-        {
-            _updateCheckState = UpdateCheckState.Updating;
-            _updateCheckBtn?.SetEnabled(false);
-            SetUpdateCheckStatus("update_check_updating");
-
-            if (_updateCheckKind == PackageManagerHelper.SelfInstallKind.Local)
-            {
-                // Local (file:/embedded) installs update on disk -- a git clone fast-forwards, anything else swaps in
-                // the release archive -- instead of asking the Package Manager to rewrite the manifest.
-                LocalSelfUpdateService.Start(_updateCheckVersion, OnLocalUpdateCompleted);
-                return;
-            }
-
-            PackageManagerHelper.UpdateSelf(_updateCheckKind, _updateCheckVersion, (success, message) =>
-            {
-                if (_updateCheckState != UpdateCheckState.Updating) return;
-                if (success)
-                {
-                    // The package swap triggers a domain reload that tears this UI down anyway.
-                    SetUpdateCheckStatus("update_check_done");
-                }
-                else
-                {
-                    EnterIdleState("update_check_failed_fmt",
-                        argKey: ResolveFailureReasonKey(message),
-                        argText: message);
-                }
-            });
-        }
-
-        /// <summary>
-        /// Maps the failure text from <see cref="PackageManagerHelper"/> to a localization key when it
-        /// is one of our own sentinels; returns null when the text is an upstream Package Manager
-        /// diagnostic, which is shown verbatim.
-        /// </summary>
-        private static string ResolveFailureReasonKey(string message)
-        {
-            if (string.IsNullOrEmpty(message)) return "update_check_reason_unknown";
-            if (message == PackageManagerHelper.BusyMessage) return "update_check_reason_busy";
-            if (message == PackageManagerHelper.UnknownErrorMessage) return "update_check_reason_unknown";
-            return null;
-        }
-
-        private void EnterReadyState(string targetKey, string targetLiteral)
-        {
-            _updateCheckState = UpdateCheckState.Ready;
-            _updateCheckTargetKey = targetKey;
-            _updateCheckTargetLiteral = targetLiteral;
-            SetUpdateCheckStatus("update_check_new_version_fmt");
-            ApplyUpdateCheckButtonText();
-            _updateCheckBtn?.SetEnabled(true);
-        }
-
-        private void EnterIdleState(string statusKey, string argKey = null, string argText = null)
-        {
-            _updateCheckState = UpdateCheckState.Idle;
-            _updateCheckTargetKey = null;
-            _updateCheckTargetLiteral = null;
-            SetUpdateCheckStatus(statusKey, argKey, argText);
-            ApplyUpdateCheckButtonText();
-            _updateCheckBtn?.SetEnabled(true);
-        }
-
-        private void SetUpdateCheckStatus(string key, string argKey = null, string argText = null)
-        {
-            _updateCheckStatusKey = key;
-            _updateCheckStatusArgKey = argKey;
-            _updateCheckStatusArgText = argText;
-            ApplyUpdateCheckStatus();
-        }
-
-        private void ApplyUpdateCheckStatus()
-        {
-            if (_updateCheckStatus == null) return;
-
-            if (string.IsNullOrEmpty(_updateCheckStatusKey))
-            {
-                _updateCheckStatus.text = string.Empty;
-                return;
-            }
-
-            // The "new version" status carries the update target as its argument, and that target may
-            // itself be a localized string, so re-read it here instead of trusting the value captured
-            // when the check ran.
-            var arg = _updateCheckStatusKey == "update_check_new_version_fmt"
-                ? UpdateCheckTargetText
-                : (_updateCheckStatusArgKey != null
-                    ? SkillsLocalization.Get(_updateCheckStatusArgKey)
-                    : _updateCheckStatusArgText);
-
-            _updateCheckStatus.text = arg == null
-                ? SkillsLocalization.Get(_updateCheckStatusKey)
-                : SkillsLocalization.Get(_updateCheckStatusKey, arg);
-        }
-
-        private void ApplyUpdateCheckButtonText()
-        {
-            if (_updateCheckBtn == null) return;
-
-            // Updating keeps the Ready label (the button is disabled meanwhile).
-            _updateCheckBtn.text =
-                _updateCheckState == UpdateCheckState.Ready || _updateCheckState == UpdateCheckState.Updating
-                    ? SkillsLocalization.Get("update_check_update_now_fmt", UpdateCheckTargetText)
-                    : SkillsLocalization.Get("update_check_btn");
-        }
-
-        private static SkillsLocalization.Language ParseLanguage(string value) =>
-            (SkillsLocalization.Language)Enum.Parse(typeof(SkillsLocalization.Language), value);
-
-        // ===== Permissions group helpers =====
-
-        private void SyncModeDropdownValue(SkillsOperatingMode mode)
-        {
-            if (_modeDropdown == null) return;
-            int idx = Array.IndexOf(_modeOrder, mode);
-            if (idx < 0 || idx >= _modeDropdown.choices.Count) return;
-            _modeDropdown.SetValueWithoutNotify(_modeDropdown.choices[idx]);
-        }
-
-        // The index is looked up back into the enum via _dryRunPolicyOrder, not through the localized text.
-        private void ApplyDryRunPolicyChoice(string choice)
-        {
-            if (_dryRunPolicyDropdown == null) return;
-            int idx = _dryRunPolicyDropdown.choices.IndexOf(choice);
-            if (idx < 0 || idx >= _dryRunPolicyOrder.Length) return;
-            var target = _dryRunPolicyOrder[idx];
-            if (DryRunPolicyService.Current != target)
-                DryRunPolicyService.Current = target; // The setter raises OnChanged -> RefreshDryRunPolicyUi
-        }
-
-        private void RefreshDryRunPolicyUi()
-        {
-            var policy = DryRunPolicyService.Current;
-            int idx = Array.IndexOf(_dryRunPolicyOrder, policy);
-            if (_dryRunPolicyDropdown != null && idx >= 0 && idx < _dryRunPolicyDropdown.choices.Count)
-                _dryRunPolicyDropdown.SetValueWithoutNotify(_dryRunPolicyDropdown.choices[idx]);
-            if (_dryRunPolicyHint == null) return;
-            switch (policy)
-            {
-                case DryRunPolicy.HighRisk:
-                    _dryRunPolicyHint.text = SkillsLocalization.Get("dryrun_policy_high_risk_hint");
-                    break;
-                case DryRunPolicy.AllWrites:
-                    _dryRunPolicyHint.text = SkillsLocalization.Get("dryrun_policy_all_writes_hint");
-                    break;
-                default:
-                    _dryRunPolicyHint.text = SkillsLocalization.Get("dryrun_policy_off_hint");
-                    break;
-            }
-        }
-
-        private void ApplyModeHintText(SkillsOperatingMode mode)
-        {
-            if (_modeHint == null) return;
-            switch (mode)
-            {
-                case SkillsOperatingMode.Approval:
-                    _modeHint.text = SkillsLocalization.Get("perm_mode_approval_hint");
-                    break;
-                case SkillsOperatingMode.Auto:
-                    _modeHint.text = SkillsLocalization.Get("perm_mode_auto_hint");
-                    break;
-                case SkillsOperatingMode.Bypass:
-                    _modeHint.text = SkillsLocalization.Get("perm_mode_bypass_hint");
-                    break;
-                default:
-                    _modeHint.text = string.Empty;
-                    break;
-            }
-        }
-
-        /// <summary>
-        /// Unity CLI group: title/button text + binding-status hint. Binding happens in
-        /// UnityCliWindow; the drawer only needs to fetch the latest state once per localization
-
-
-        /// <summary>
-        /// Syncs the three categories of permission UI: mode toggles, the Approval settings row,
-        /// and the Pending/Granted lists.
-        /// Called by the OnChanged event, this class's initialization, and localization switches.
-        /// </summary>
-        private void RefreshPermissionsUi()
-        {
-            if (_drawerContainer == null) return;
-            var mode = SkillsModeManager.CurrentMode;
-
-            // 1) Sync the dropdown to the current mode + refresh the hint
-            SyncModeDropdownValue(mode);
-            ApplyModeHintText(mode);
-
-            // Panel approval is mandatory; do not offer a switch that cannot change it.
-            _panelApprovalRow.SetVisible(false);
-            if (_panelApprovalToggle != null)
-                _panelApprovalToggle.SetValueWithoutNotify(SkillsModeManager.PanelApprovalRequired);
-            if (_confirmToggle != null)
-                _confirmToggle.SetValueWithoutNotify(ConfirmationTokenService.RequireConfirmation);
-
-            _tabVisibleSkillsToggle?.SetValueWithoutNotify(TabVisibilitySettings.GetUserPreference("skills"));
-            _tabVisibleAiConfigToggle?.SetValueWithoutNotify(TabVisibilitySettings.GetUserPreference("aiconfig"));
-            _tabVisibleUnityCliToggle?.SetValueWithoutNotify(TabVisibilitySettings.GetUserPreference("unitycli"));
-            _tabVisibleHistoryToggle?.SetValueWithoutNotify(TabVisibilitySettings.GetUserPreference("history"));
-            _tabVisibleAnalyticsToggle?.SetValueWithoutNotify(TabVisibilitySettings.GetUserPreference("analytics"));
-            _tabVisibleEvaluationToggle?.SetValueWithoutNotify(TabVisibilitySettings.GetUserPreference("evaluation"));
-
-            // 3) The Pending list — shown only in Approval mode + when there are pending items
-            var pending = SkillsModeManager.PendingGrantRequests;
-            bool showPending = mode == SkillsOperatingMode.Approval && pending.Count > 0;
-            _pendingSection.SetVisible(showPending);
-            if (showPending)
-            {
-                if (_pendingTitle != null)
-                    _pendingTitle.text = string.Format(
-                        SkillsLocalization.Get("perm_pending_requests_fmt"),
-                        pending.Count);
-                RebuildPendingList(pending);
-            }
-            else if (_pendingList != null)
-            {
-                _pendingList.Clear();
-            }
-
-            // 4) The Allowlist list — shown in Approval/Auto (hidden in Bypass)
-            var allowlist = SkillsModeManager.AllowlistSkills;
-            bool showAllowlist = mode != SkillsOperatingMode.Bypass;
-            _allowlistSection.SetVisible(showAllowlist);
-            if (showAllowlist)
-            {
-                if (_allowlistFoldout != null)
-                    _allowlistFoldout.text = string.Format(
-                        SkillsLocalization.Get("perm_allowlist_skills_fmt"),
-                        allowlist.Count);
-                if (_allowlistAddBtn != null)
-                    _allowlistAddBtn.SetEnabled(true);
-                if (_allowlistClearBtn != null)
-                    _allowlistClearBtn.SetEnabled(allowlist.Count > 0);
-                RebuildAllowlistList(allowlist);
-            }
-            else if (_allowlistList != null)
-            {
-                _allowlistList.Clear();
-            }
-        }
-
-        private void RebuildPendingList(IReadOnlyList<GrantRequest> pending)
-        {
-            if (_pendingList == null) return;
-            _pendingList.Clear();
-            foreach (var req in pending)
-                _pendingList.Add(BuildPendingRow(req));
-        }
-
-        private static VisualElement BuildPendingRow(GrantRequest req)
-        {
-            var card = new VisualElement();
-            card.AddToClassList("task-card");
-            card.AddToClassList("built-card");
-
-            var head = new VisualElement();
-            head.AddToClassList("built-row");
-            var title = new Label($"{req.SkillName}  ({req.Channel})  #{PermissionUiHelpers.ShortToken(req.Token)}");
-            title.AddToClassList("bold-label");
-            title.AddToClassList("card-row__title");
-            head.Add(title);
-
-            var expires = new Label(PermissionUiHelpers.FormatCountdown(req.ExpiresAtUtc));
-            expires.AddToClassList("setting-hint");
-            expires.AddToClassList(PendingExpiresClass); // marker for RefreshPendingExpiry sweep
-            expires.AddToClassList("pending-row__expires");
-            expires.userData = req.ExpiresAtUtc;
-            head.Add(expires);
-            card.Add(head);
-
-            if (!string.IsNullOrEmpty(req.ArgsSummary))
-            {
-                var args = new Label($"args: {req.ArgsSummary}");
-                args.AddToClassList("setting-hint");
-                args.AddToClassList("pending-row__args");
-                card.Add(args);
-            }
-
-            bool isPanel = req.Channel == "panel";
-
-            // Channel-specific feedback: the panel channel goes through the panel's Approve; the
-            // dialog channel's approval happens in the AI chat, the panel button doesn't apply
-            // there, so give a clear pointer instead
-            if (isPanel && req.ApprovedByPanel)
-            {
-                var status = new Label(SkillsLocalization.Get("perm_approved_waiting"));
-                status.AddToClassList("setting-hint");
-                status.AddToClassList("pending-row__note");
-                card.Add(status);
-            }
-            else if (!isPanel)
-            {
-                var chatHint = new Label(SkillsLocalization.Get("perm_approve_in_chat"));
-                chatHint.AddToClassList("setting-hint");
-                chatHint.AddToClassList("pending-row__note");
-                card.Add(chatHint);
-            }
-
-            var actions = new VisualElement();
-            actions.AddToClassList("pending-row__actions");
-            var approveBtn = new Button(() => SkillsModeManager.Approve(req.Token))
-            {
-                text = SkillsLocalization.Get("perm_approve")
-            };
-            approveBtn.AddToClassList("mini-btn");
-            approveBtn.AddToClassList("mini-btn--right-gap");
-            approveBtn.SetEnabled(isPanel && !req.ApprovedByPanel); // Clickable only when the panel channel hasn't approved yet
-            actions.Add(approveBtn);
-
-            var denyBtn = new Button(() => SkillsModeManager.Deny(req.Token))
-            {
-                text = SkillsLocalization.Get("perm_deny")
-            };
-            denyBtn.AddToClassList("mini-btn");
-            denyBtn.AddToClassList("danger");
-            actions.Add(denyBtn);
-
-            card.Add(actions);
-            return card;
-        }
-
-        /// <summary>
-        /// Opens AllowlistPickerWindow — supports search, checkbox selection grouped by
-        /// Category, select-all-in-group, and merges the high-risk confirmation on submit. The
-        /// window handles calling AddToAllowlist itself; this controller auto-refreshes the list
-        /// on the OnChanged chain.
-        /// </summary>
-        private void OnAddAllowlistClicked()
-        {
-            AllowlistPickerWindow.Open();
-        }
-
-        private void RebuildAllowlistList(IReadOnlyCollection<string> allowlist)
-        {
-            if (_allowlistList == null) return;
-            _allowlistList.Clear();
-
-            if (allowlist.Count == 0)
-            {
-                var empty = new Label(SkillsLocalization.Get("perm_no_allowlist"));
-                empty.AddToClassList("setting-hint");
-                _allowlistList.Add(empty);
-                return;
-            }
-
-            // Resolve name → Category using the SkillRouter snapshot; an unregistered skill (e.g.
-            // during the registry's refresh interval) is grouped into the special "(Unknown)"
-            // bucket rather than dropped, so the user can at least see it and Remove it.
-            // The unfiltered snapshot is required here: an allowlist can hold skill names the
-            // current profile hides (switching profile does not clear the allowlist), and the
-            // filtered snapshot would drop every one of them into "(Unknown)", leaving the user
-            // unable to tell which module an entry belongs to.
-            var nameToCategory = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            try
-            {
-                foreach (var s in SkillRouter.GetAllSkillsSnapshotUnfiltered() ?? Array.Empty<SkillRouter.SkillInfo>())
-                {
-                    if (s != null && !string.IsNullOrEmpty(s.Name))
-                        nameToCategory[s.Name] = s.Category.ToString();
-                }
-            }
-            catch { /* If the snapshot fails, group everything into Unknown */ }
-
-            var grouped = allowlist
-                .GroupBy(n => nameToCategory.TryGetValue(n, out var c) ? c : "(Unknown)")
-                .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase);
-
-            foreach (var group in grouped)
-            {
-                var items = group.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
-                var foldout = new Foldout
-                {
-                    text = $"{group.Key}  ({items.Count})",
-                    value = false, // Collapsed by default to save space; the user expands it to view
-                };
-                foldout.AddToClassList("allowlist-foldout");
-
-                foreach (var name in items)
-                    foldout.Add(BuildAllowlistRow(name));
-
-                _allowlistList.Add(foldout);
-            }
-        }
-
-        private static VisualElement BuildAllowlistRow(string skillName)
-        {
-            var row = new VisualElement();
-            row.AddToClassList("built-row");
-            row.AddToClassList("allowlist-row");
-            var label = new Label(skillName);
-            label.AddToClassList("card-row__title");
-            row.Add(label);
-
-            var removeBtn = new Button(() => SkillsModeManager.RemoveFromAllowlist(skillName))
-            {
-                text = SkillsLocalization.Get("perm_remove_from_allowlist")
-            };
-            removeBtn.AddToClassList("mini-btn");
-            row.Add(removeBtn);
-            return row;
-        }
-
-        /// <summary>
-        /// Runs once per second: first compares a pending+granted snapshot to decide whether the
-        /// list needs rebuilding, otherwise just refreshes the countdown.
-        /// If the OnChanged event chain is ever lost (background window, cross-domain calls,
-        /// etc.), this polling is the fallback.
-        /// </summary>
-        private void TickPermissions()
-        {
-            var snapshot = ComputePermSnapshot();
-            if (snapshot != _lastPermSnapshot)
-            {
-                _lastPermSnapshot = snapshot;
-                RefreshPermissionsUi();
-            }
-            else
-            {
-                RefreshPendingExpiry();
-            }
-        }
-
+        private string _updateCheckVersion;
+        private string _updateCheckTargetKey;
+        private string _updateCheckTargetLiteral;
+        private string _updateCheckStatusKey;
+        private string _updateCheckStatusArgKey;
+        private string _updateCheckStatusArgText;
+        private string _updateModeHintKey;
+        private string _updateModeHintArg;
         private string _lastPermSnapshot = "";
-
-        private static string ComputePermSnapshot()
-        {
-            var pending = SkillsModeManager.PendingGrantRequests;
-            var allowlist = SkillsModeManager.AllowlistSkills;
-            var sb = new System.Text.StringBuilder(64);
-            sb.Append((int)SkillsModeManager.CurrentMode).Append('|');
-            sb.Append(SkillsModeManager.PanelApprovalRequired ? '1' : '0').Append('|');
-            sb.Append('p').Append(pending.Count).Append(':');
-            for (int i = 0; i < pending.Count; i++)
-                sb.Append(pending[i].Token).Append(pending[i].ApprovedByPanel ? '+' : '-').Append(',');
-            sb.Append('|').Append('a').Append(allowlist.Count).Append(':');
-            foreach (var s in allowlist)
-                sb.Append(s).Append(',');
-            return sb.ToString();
-        }
-
-        /// <summary>
-        /// Scans the pending list's expires Labels once per second, recomputing the text from
-        /// the UTC expiry time stored in userData.
-        /// Doesn't rebuild the entries, to avoid disrupting any hover/focus in progress; once
-        /// expiry reaches 0, the next OnChanged clears the entry.
-        /// </summary>
-        private void RefreshPendingExpiry()
-        {
-            if (_pendingList == null) return;
-            // Skip when there's nothing pending — avoids iterating an empty list every second.
-            if (SkillsModeManager.CurrentMode != SkillsOperatingMode.Approval) return;
-            if (SkillsModeManager.PendingGrantRequests.Count == 0) return;
-
-            _pendingList.Query<Label>(className: PendingExpiresClass).ForEach(label =>
-            {
-                if (label.userData is DateTime expiresUtc)
-                    label.text = PermissionUiHelpers.FormatCountdown(expiresUtc);
-            });
-        }
     }
 }
 

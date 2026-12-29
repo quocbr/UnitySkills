@@ -1,6 +1,6 @@
 # Editors, install & modules — unity-cli command reference
 
-Part of the **`unity-cli`** skill. See that skill's `SKILL.md` for CLI install, global flags,
+Part of the **`unity-cli`** skill. See the main skill page for CLI install, global flags,
 environment variables, exit codes, and common workflows. All global flags (`--format json`,
 `--non-interactive`, `--yes`, `--proxy`, …) apply to every command below.
 
@@ -39,6 +39,8 @@ unity editors --long
 unity editors --watch
 unity editors --installed --watch
 ```
+
+`unity editors --releases` fails when the releases service can't be reached or answers with an error, instead of printing an empty list: exit `7` when it is unreachable, `14` on a timeout, `3` on a `401` or `403`, and `6` on any other error status.
 
 `unity editors` honors `--format tsv` and `--format ndjson` for its default listing. Identifier columns keep their natural width even if the table exceeds the terminal — they are no longer silently truncated.
 
@@ -94,7 +96,7 @@ unity editors path 6000.0.47f1
 unity editors path 6000.0.47f1 --architecture arm64 --json
 ```
 
-Honors `--architecture` and `--format` / `--json`, and reports ambiguous matches so you can narrow by version or architecture.
+Honors `--architecture` and `--format` / `--json`, and reports ambiguous matches so you can narrow by version or architecture. `--format ndjson` prints the same `data` as `--json`, as one result line.
 
 #### editors install-path
 
@@ -162,6 +164,8 @@ The report lists version, architecture, path, size, and status, then the total r
 
 When an Editor folder holds files this user can't delete (installed with `sudo` or by a package), `prune --remove`, `uninstall` and `editors upgrade --replace` remove it through an administrator password dialog, and only on a terminal: one line says why first. With no terminal on stdin, under `--non-interactive`, in CI, or with `--format json`/`ndjson`/`tsv`, they stop before anything is removed with exit 2 and code `UNINSTALL_ELEVATION_NEEDS_TERMINAL`. Run the command from a terminal or as root; `UNITY_NO_ELEVATE=1` skips the dialog but refuses the removal too.
 
+When no installed Editor matches the version you name (or its architecture), `uninstall`, `editors path`, `editors verify`, `editors modules`, `install-modules` and `modules <version>` exit 11 with error code `EDITOR_NOT_INSTALLED`. Install it with `unity install <version>`, or check the version with `unity editors list`.
+
 **`--remove-missing` is a separate, safer candidate class:** editors registered with `unity editors add` (typically internal branch builds) whose recorded install path no longer resolves on disk at all.
 
 ```bash
@@ -172,7 +176,7 @@ unity editors prune --remove-missing
 unity editors prune --remove-missing --yes
 ```
 
-Unlike `--remove`, this never touches the filesystem — the folder is already gone, so there is nothing to delete, and confirming only updates the registry. It doesn't require the running-editor check to succeed, since nothing can be running out of a folder that no longer exists. The two flags are independent and neither implies the other; `--format json`/`ndjson` carry the missing-path rows under `data.missing`.
+Unlike `--remove`, this never touches the filesystem — the folder is already gone, so there is nothing to delete, and confirming only updates the registry. It doesn't require the running-editor check to succeed, since nothing can be running out of a folder that no longer exists. The two flags are independent and neither implies the other; `--format json`/`ndjson` carry the missing-path rows under `data.missing`. Under `--format tsv` (the default when piped) a run that finds missing editors prints its json `data` as one `key<TAB>value` record: a `key value` header, then one row per json key path, such as `editors.0.version` or `missing.0.path`. A removal that was never attempted prints no `removed` row. A run with nothing missing prints the plain `editors` table.
 
 #### editors verify
 
@@ -226,6 +230,9 @@ unity editor add /path/to/Unity/Editor
 
 # Skip fetching module metadata (faster, but modules won't be listed until refreshed)
 unity editor add /path/to/Unity/Editor --no-fetch-modules
+
+# Register an unsigned development build (for example a locally built trunk Editor)
+unity editor add /path/to/Unity/Editor --skip-signature-check
 ```
 
 ---
@@ -307,7 +314,7 @@ unity install 6000.0.47f1 --no-elevate --yes --accept-eula
 
 A transient editor or module download failure (a dropped connection, a truncated transfer) is retried with the same bounded policy `install-modules` already uses (two attempts by default; `UNITY_INSTALL_RETRIES` sets the count for both commands, and the `--retries` flag exists on `install-modules` only — `unity install` has no such flag) before the install fails. When installing an editor with several modules, a failed module no longer aborts the whole batch — `unity install` (and `unity install-modules`) continue with the remaining items and exit non-zero if any failed. Each editor and module is listed as installed (✓), failed (✗), or pending (·); the NDJSON `result` frame carries the same breakdown as an `items` array (each entry has `uid`, `name`, `kind`, `status`), so scripts can tell exactly which modules succeeded even on a non-zero exit.
 
-**NDJSON progress frames** for `unity install` and `unity install-modules` include a `phase: 'download' | 'install'` field so scripts can switch to an indeterminate spinner during the install phase (which is genuinely indeterminate — NSIS on Windows only reports success/failure). During the install phase, `pct` is locked at 50 and only jumps to 100 on completion. Module download/install progress is nested under the parent editor via `parentItemUid`, so consumers see one editor group with its modules rather than one group per module.
+**NDJSON progress frames** for `unity install` and `unity install-modules` include a `phase: 'download' | 'install'` field so scripts can switch to an indeterminate spinner during the install phase (which is genuinely indeterminate — NSIS on Windows only reports success/failure). During the install phase, `pct` is locked at 50 and only jumps to 100 on completion. Up to three payloads download at once (`UNITY_INSTALL_MAX_CONCURRENT_DOWNLOADS`, `1` to `16`), so a download frame's `msg` can name several items (`Downloading Japanese, Korean...`); items still install one at a time, in order. Module download/install progress is nested under the parent editor via `parentItemUid`, so consumers see one editor group with its modules rather than one group per module.
 
 On an interactive terminal, `unity install` also reports progress to the terminal application itself via the `OSC 9;4` escape sequence — on Windows Terminal the taskbar icon fills with download/install progress and spinners show as indeterminate, so you don't need to keep the window focused. It's emitted only on a TTY (never in piped or machine-consumed output), always cleared on exit, and ignored by terminals that don't support it.
 
@@ -363,20 +370,6 @@ unity install 6000.0.47f1 --download-only --operating-system windows -m il2cpp -
 ```
 
 Each payload is checked against its published size and checksum before the run reports success, and a payload that fails is removed. Only the modules you name with `-m` are fetched, and the license gate is unchanged: a non-interactive run needs `--accept-eula`. The envelope's items end as `downloaded` (listed in `data.completedUids`) and `data.path` is the download folder; the human summary says where the files are and that nothing was installed. `-d/--download-directory` still means a portable install and cannot be combined with it, nor can `--resume`, `--set-default` or `--list-modules` (exit 2). `--changeset` with another OS's `--operating-system` is still refused.
-
-#### Headless Linux Editor (`--headless`)
-
-On Linux, a release can also ship a headless Editor that runs with no display, for CI and servers. `unity install` never picks it on its own:
-
-- `--headless` installs the headless Editor. A release without one, or a macOS or Windows target, fails with `INSTALL_HEADLESS_UNAVAILABLE`. The bundled catalog doesn't list the headless Editor, so the same error appears when the CLI falls back to it offline.
-- Without it, the version picker (`unity install` with no version, on a terminal) asks which one, with the regular Editor selected. Any other run installs the regular Editor, even on a machine with no display.
-
-The headless Editor leaves out the modules it can't use, such as iOS and visionOS. A release without a headless Editor installs the regular one unless `--headless` was given.
-
-```bash
-# A CI image: the headless Editor and Android support
-unity install 6000.7.0f1 --headless -m android --accept-eula
-```
 
 #### Linux arm64: experimental x86_64 Editor under FEX-Emu
 

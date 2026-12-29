@@ -1,8 +1,8 @@
 # Unity Skills Workbench
 
-Workbench sử dụng UnitySkills **3.0.0** của Besty.
+Workbench sử dụng UnitySkills **3.5.2** của Besty.
 
-Dự án Unity 6 cung cấp **một skill duy nhất, `$unity-skills`**, kết hợp hướng dẫn chính thức của Unity, các mẫu Unity 6.3 của Nice Wolf Studio và công cụ thao tác trực tiếp trong Editor của Besty. [Danh mục quy trình hợp nhất](unity-skills/references/workflows.md) bao gồm review C#, gameplay, Input System, ECS/DOTS, UI, CLI, vật lý, đồ họa và các nhóm tác vụ khác.
+Dự án Unity 6 cung cấp **một skill duy nhất, `$unity-skills`**, kết hợp hướng dẫn chính thức của Unity, các mẫu Unity 6.3 của Nice Wolf Studio và công cụ thao tác trực tiếp trong Editor của Besty. [Danh mục quy trình hợp nhất](unity-skills/references/workflows.md) bao gồm review C#, gameplay, Input System, ECS/DOTS, UI, CLI, vật lý, đồ họa, multiplayer, XR và các nhóm tác vụ khác.
 
 ## Bắt đầu
 
@@ -13,7 +13,7 @@ Dự án Unity 6 cung cấp **một skill duy nhất, `$unity-skills`**, kết h
    python scripts/install_skills.py --agent codex
    ```
 
-   Dùng `--agent claude-code` cho Claude Code. Nếu đã cài bản tách rời, thêm `--migrate` để sao lưu các bản nhận diện được ra ngoài thư mục agent quét và thay bằng skill hợp nhất. Nếu muốn dùng Python client của Besty, cài `requests` trong môi trường Python của agent bằng `python -m pip install requests`.
+   Dùng `--agent claude-code` cho Claude Code. Nếu đã cài bản tách rời, thêm `--migrate` để sao lưu các bản nhận diện được ra ngoài thư mục agent quét và thay bằng skill hợp nhất. Python client của Besty chỉ dùng thư viện chuẩn của Python 3, không cần cài thêm `requests`.
 3. Trong Unity, mở **Window > UnitySkills**, bật máy chủ và ghi lại cổng hiện trong bảng điều khiển. Ví dụ, nếu cổng là `8090`, kiểm tra bằng lệnh sau.
 
    ```powershell
@@ -42,7 +42,9 @@ Cập nhật bằng cách dán lại cùng URL vào **Install package from Git U
 
 Sau khi cập nhật gói, dùng **AI Config → Cập nhật (Project)** hoặc **Cập nhật (Global)** cho agent đang dùng để nhận nội dung skill mới. Khi cài từ workspace bằng Python, thêm `--migrate` để sao lưu bản Workbench cũ trước khi thay thế.
 
-Khi nâng cấp lên 3.0.0, UnitySkills chuyển lịch sử Workflow cũ sang `Library/UnitySkills/workflow_legacy/` và tự xóa bản lưu đó sau 14 ngày. [Ghi chú phát hành v3.0.0](https://github.com/Besty0728/Unity-Skills/releases/tag/v3.0.0)
+Từ 3.5, UnitySkills gộp 873 tên skill cũ thành 71 skill, phần lớn gọi kèm `action`. Ví dụ, `package_search` nay là `package:search`. Sau khi nâng cấp từ 3.0.0, mở **Window → UnitySkills → Skills** để kiểm tra lại Allowlist và các skill đã tắt. Nếu script của bạn gọi API bằng tên cũ, hãy đổi sang tên mới. [Ghi chú phát hành v3.5.2](https://github.com/Besty0728/Unity-Skills/releases/tag/v3.5.2)
+
+Nếu nâng cấp từ bản trước 3.0, lịch sử Workflow cũ được chuyển sang `Library/UnitySkills/workflow_legacy/` và tự xóa sau 14 ngày.
 
 ### Tự gọi skill khi viết hoặc review C# trong Claude Code
 
@@ -52,17 +54,23 @@ Thử gửi `Review JourneyPanel.cs, tìm nguyên nhân nút Use không chạy. 
 
 ## Bật hoặc tắt skill
 
-Trong **Window → UnitySkills → Skills**, bỏ dấu chọn cạnh tên một skill hoặc cạnh tiêu đề nhóm để tắt. Chọn lại để bật. Lựa chọn được lưu riêng cho từng project. Khi bật lại một nhóm, trạng thái riêng của từng skill trong nhóm vẫn được áp dụng.
+Trong **Window → UnitySkills → Skills**, bạn có thể bật hoặc tắt theo ba cấp:
 
-Các skill REST đã tắt bị ẩn khỏi danh mục API và bị chặn nếu agent gọi theo tên. Chế độ quyền của UnitySkills vẫn áp dụng cho các skill đang bật.
+- **Nhóm:** ô chọn cạnh tiêu đề nhóm.
+- **Skill:** ô chọn cạnh tên skill, ví dụ `gameobject`.
+- **Action:** mở skill rồi dùng ô chọn cạnh từng action, ví dụ `gameobject:delete`.
+
+Lựa chọn được lưu riêng cho từng project. Khi bật lại một nhóm hoặc skill, trạng thái riêng của các mục bên trong vẫn được giữ.
+
+Mục đã tắt bị ẩn khỏi danh mục API và bị chặn nếu agent gọi theo tên. Chế độ quyền của UnitySkills vẫn áp dụng cho các mục đang bật.
 
 ## Mã nguồn và giấy phép
 
 | Thành phần | Bản nguồn đã ghim | Giấy phép |
 | --- | --- | --- |
-| [Skills chính thức](upstream/unity-technologies-skills/skills) | [`60f95e6`](https://github.com/Unity-Technologies/skills/tree/60f95e6d4beaeacf4dfdff7829ec9b35008a0be0) | [Unity Companion License](upstream/unity-technologies-skills/LICENSE.md) |
-| [Gói Besty và Python client](upstream/besty-unity-skills/SkillsForUnity) | [`aa955d9`](https://github.com/Besty0728/Unity-Skills/tree/aa955d9ddf148b2fba1f46a4da2370004d9e2b36), v3.0.0 | [MIT](upstream/besty-unity-skills/LICENSE) |
+| [Skills chính thức](upstream/unity-technologies-skills/skills) | [`e1193de`](https://github.com/Unity-Technologies/skills/tree/e1193de643289528359b5a59369f51e9ec9e2db5) | [Unity Companion License](upstream/unity-technologies-skills/LICENSE.md) |
+| [Gói Besty và Python client](upstream/besty-unity-skills/SkillsForUnity) | [`8cd5fb2`](https://github.com/Besty0728/Unity-Skills/tree/8cd5fb28a5ae850a403aa7cb214b68b0fa129cfd), v3.5.2 | [MIT](upstream/besty-unity-skills/LICENSE) |
 | [Hướng dẫn Nice Wolf Studio](unity-skills/references/nice-wolf-studio) | [`a149d3e`](https://github.com/Nice-Wolf-Studio/unity-claude-skills/tree/a149d3e995420432f52b0899092daa4b069f441f) | [MIT](upstream/nice-wolf-studio-unity-claude-skills/LICENSE) |
-| [Hướng dẫn gamedev và bộ kiểm tra `.meta`/GUID](upstream/gamedev-agent-skills/SOURCE.md) | [`2ee8518`](https://github.com/gamedev-skills/awesome-gamedev-agent-skills/tree/2ee85183666929223cc8b1bdb53da5e7d3fb4804), v2.0.0 | [Apache-2.0](upstream/gamedev-agent-skills/LICENSE), [NOTICE](upstream/gamedev-agent-skills/NOTICE) |
+| [Hướng dẫn gamedev và bộ kiểm tra `.meta`/GUID](upstream/gamedev-agent-skills/SOURCE.md) | [`2edd54a`](https://github.com/gamedev-skills/awesome-gamedev-agent-skills/tree/2edd54a2af7234030770e862b155057df79988be), v3.1.0 | [Apache-2.0](upstream/gamedev-agent-skills/LICENSE), [NOTICE](upstream/gamedev-agent-skills/NOTICE) |
 
 Mẫu `unity-skills/` giữ thông báo bản quyền và giấy phép của cả bốn nguồn. Danh mục quy trình mở hướng dẫn theo tác vụ, gồm game feel, camera, UI/UX, âm thanh và các chủ đề Unity khác. Bộ kiểm tra `.meta`/GUID của awesome-gamedev-agent-skills là công cụ chỉ đọc cho lúc sửa asset ngoài Editor. Phần Unity Ops được tích hợp ở mức hướng dẫn chẩn đoán CLI, còn quyền thực thi tiếp tục do Workbench và agent kiểm soát. Unity Companion License áp dụng cho phần của Unity Technologies khi dùng với dự án phụ thuộc Unity. [Điều khoản Unity Companion License](https://unity.com/legal/licenses/unity-companion-license).

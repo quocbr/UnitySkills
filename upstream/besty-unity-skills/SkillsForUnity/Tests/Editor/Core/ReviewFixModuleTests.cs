@@ -26,7 +26,7 @@ namespace UnitySkills.Tests.Core
     /// <para>Also the 2026-08-23 live-8090 batch:
     /// <list type="bullet">
     /// <item>L3 — Addressables group/profile lookup failures were misrouted to gameobject_find / asset_find</item>
-    /// <item>L4 — YooAsset runtime validation jobs were routed to job_list, which can't see them at all</item>
+    /// <item>L4 — YooAsset runtime validation jobs were routed to job:list, which can't see them at all</item>
     /// <item>L5 — prefab_set_property had no Quaternion branch (every localRotation write failed)</item>
     /// <item>L7 — smoke-probe fixture handling: a lightmap getter that throws + a relaxed whitelist</item>
     /// </list>
@@ -67,7 +67,7 @@ namespace UnitySkills.Tests.Core
         /// even though none of them refer to a property that actually exists on any material/shader/component
         /// instance — they are internal GraphicsSettings/ShaderGraph lookup failures. Now all three fall
         /// through to the generic "property not found" fallback branch, whose only SuggestedFix leads with
-        /// component_get_properties.
+        /// component:get.
         /// </summary>
         [TestCase("Always Included Shaders property not found in GraphicsSettings")]
         [TestCase("Shader Graph property type not found: Vector4")]
@@ -75,19 +75,19 @@ namespace UnitySkills.Tests.Core
         public void Classify_MisroutedGraphicsLiterals_NoLongerSuggestMaterialOrSerializedReader(string message)
         {
             var classification = SkillErrorClassifier.Classify(message);
-            var suggestedSkills = SuggestedSkillNames(classification);
+            var suggestedSkills = SuggestedRoutes(classification);
 
-            Assert.That(suggestedSkills, Has.None.EqualTo("material_get_properties"),
-                $"'{message}' still suggests material_get_properties — the anchor tightening regressed.");
-            Assert.That(suggestedSkills, Has.None.EqualTo("component_get_serialized_properties"),
-                $"'{message}' still suggests component_get_serialized_properties — the anchor tightening regressed.");
-            Assert.That(suggestedSkills, Has.Some.EqualTo("component_get_properties"),
+            Assert.That(suggestedSkills, Has.None.EqualTo("material:get_info"),
+                $"'{message}' still suggests material:get_info — the anchor tightening regressed.");
+            Assert.That(suggestedSkills, Has.None.EqualTo("component:get:serialized"),
+                $"'{message}' still suggests the serialized reader — the anchor tightening regressed.");
+            Assert.That(suggestedSkills, Has.Some.EqualTo("component:get"),
                 $"'{message}' did not land in the generic property-not-found fallback as designed.");
         }
 
         /// <summary>
         /// The part #7's fix must not regress: a genuine material/shader property lookup failure still routes
-        /// to material_get_properties, unchanged.
+        /// to material:get_info.
         /// </summary>
         [TestCase("Material does not have a color property. Tried: _Color, _BaseColor")]
         [TestCase("No color property found on material")]
@@ -95,10 +95,10 @@ namespace UnitySkills.Tests.Core
         public void Classify_GenuineMaterialShaderPropertyMisses_StillRouteToMaterialGetProperties(string message)
         {
             var classification = SkillErrorClassifier.Classify(message);
-            var suggestedSkills = SuggestedSkillNames(classification);
+            var suggestedSkills = SuggestedRoutes(classification);
 
-            Assert.That(suggestedSkills, Has.Some.EqualTo("material_get_properties"),
-                $"'{message}' should still route to material_get_properties.");
+            Assert.That(suggestedSkills, Has.Some.EqualTo("material:get_info"),
+                $"'{message}' should still route to material:get_info.");
         }
 
         /// <summary>A genuine component serialized-property lookup failure must keep the routing it had before the fix.</summary>
@@ -106,34 +106,53 @@ namespace UnitySkills.Tests.Core
         public void Classify_ComponentSerializedPropertyMiss_StillRoutesToSerializedPropertiesReader()
         {
             var classification = SkillErrorClassifier.Classify("Serialized property not found: m_Foo");
-            var suggestedSkills = SuggestedSkillNames(classification);
+            var suggestedSkills = SuggestedRoutes(classification);
 
-            Assert.That(suggestedSkills, Has.Some.EqualTo("component_get_serialized_properties"),
-                "A genuine component serialized-property miss must keep routing to " +
-                "component_get_serialized_properties.");
+            Assert.That(suggestedSkills, Has.Some.EqualTo("component:get:serialized"),
+                "A genuine component serialized-property miss must route to component:get with serialized=true.");
         }
 
-        private static string[] SuggestedSkillNames(SkillErrorClassification classification) =>
+        private static string[] SuggestedRoutes(SkillErrorClassification classification) =>
             (classification.SuggestedFixes ?? new List<SuggestedFix>())
-                .Select(fix => fix.skill)
+                .Select(fix =>
+                {
+                    var args = fix.args == null ? new JObject() : JObject.FromObject(fix.args);
+                    var route = fix.skill;
+                    if (args.Value<string>("action") is string action) route += ":" + action;
+                    if (args.Value<bool?>("serialized") == true) route += ":serialized";
+                    return route;
+                })
                 .ToArray();
 
-        // ---------- #12: batch skills must declare failCount, since BatchExecutor always returns it ----------
+        // ---------- #12: batch outputs must include failCount, since BatchExecutor always returns it ----------
 
         /// <summary>
-        /// All five of these go through BatchExecutor.Execute, whose envelope unconditionally carries
-        /// totalItems/successCount/failCount/results (see BatchExecutor.cs) — Outputs should declare that faithfully.
+        /// BatchExecutor's envelope carries totalItems/successCount/failCount/results. The action schema
+        /// must expose them separately from outputs that are present only for a single item.
         /// </summary>
-        [TestCase("material_create_batch")]
-        [TestCase("material_assign_batch")]
-        [TestCase("material_set_colors_batch")]
-        [TestCase("material_set_emission_batch")]
-        [TestCase("script_create_batch")]
-        public void BatchSkill_DeclaresFailCountOutput(string skillName)
+        [TestCase("create")]
+        [TestCase("assign")]
+        [TestCase("patch")]
+        public void MaterialBatchAction_DeclaresItsBatchOutputs(string actionName)
         {
-            Assume.That(SkillRouter.TryGetSkill(skillName, out var info), Is.True, $"{skillName} is not registered.");
-            Assert.That(info.Outputs, Has.Some.EqualTo("failCount"),
-                $"{skillName}'s Outputs omits failCount even though its BatchExecutor envelope carries it.");
+            Assert.That(SkillRouter.TryGetSkill("material", out var info), Is.True);
+            Assert.That(info.TryGetAction(actionName, out var action), Is.True);
+            Assert.That(action.SupportsBatchItems, Is.True);
+            var schema = JObject.Parse(SkillRouter.GetFilteredSchema($"?names=material&action={actionName}&wire=v2"));
+            var batchOutputs = schema["skills"]?[0]?["actions"]?[actionName]?["batchOutputs"] as JArray;
+            Assert.That(batchOutputs, Is.Not.Null, schema.ToString(Formatting.None));
+            Assert.That(batchOutputs.Values<string>(), Does.Contain("totalItems"));
+            Assert.That(batchOutputs.Values<string>(), Does.Contain("successCount"));
+            Assert.That(batchOutputs.Values<string>(), Does.Contain("failCount"));
+            Assert.That(batchOutputs.Values<string>(), Does.Contain("results"));
+        }
+
+        [Test]
+        public void ScriptBatchSkill_DeclaresFailCountOutput()
+        {
+            var schema = JObject.Parse(SkillRouter.GetFilteredSchema("?names=script&action=create&wire=v2"));
+            var create = schema["skills"][0]["actions"]["create"];
+            Assert.That(create["batchOutputs"].Values<string>(), Does.Contain("failCount"));
         }
 
         // ---------- #13: SmartReferenceBind's SEMANTIC_INVALID now comes from SkillParamUtil ----------
@@ -157,9 +176,9 @@ namespace UnitySkills.Tests.Core
             {
                 GameObjectFinder.InvalidateCache();
 
-                var body = "{\"targetName\":\"" + BindTargetName + "\",\"componentName\":\"MeshRenderer\"," +
+                var body = "{\"action\":\"auto_bind\",\"targetName\":\"" + BindTargetName + "\",\"componentName\":\"MeshRenderer\"," +
                            "\"fieldName\":\"sharedMaterials\",\"sourceName\":\"" + BindSourceName + "\"}";
-                var response = JObject.Parse(SkillRouter.Execute("smart_reference_bind", body));
+                var response = JObject.Parse(SkillActionTestCall.Execute("scene_layout", body));
 
                 Assert.That(response["errorCode"]?.ToString(), Is.EqualTo("SEMANTIC_INVALID"),
                     $"Response: {response.ToString(Formatting.None)}");
@@ -199,7 +218,7 @@ namespace UnitySkills.Tests.Core
         private static object InvokeStringify(object value)
         {
             var method = typeof(PrimeTweenSkills).GetMethod("Stringify", BindingFlags.NonPublic | BindingFlags.Static);
-            Assume.That(method, Is.Not.Null, "PrimeTweenSkills.Stringify signature changed or was removed.");
+            Assert.That(method, Is.Not.Null, "PrimeTweenSkills.Stringify signature changed or was removed.");
             return method.Invoke(null, new[] { value });
         }
 
@@ -266,13 +285,13 @@ namespace UnitySkills.Tests.Core
         /// would still say about the same message, so this test can't silently pass just because the
         /// misrouting disappeared for some unrelated reason — what should be doing the work here is the declaration.</para>
         /// </summary>
-        [TestCase("GroupNotFound", "MissingGroup", "addressables_group_list", "gameobject_find")]
-        [TestCase("ProfileNotFound", "MissingProfile", "addressables_profile_get", "asset_find")]
+        [TestCase("GroupNotFound", "MissingGroup", "addressables:group", "gameobject")]
+        [TestCase("ProfileNotFound", "MissingProfile", "addressables:profile", "asset")]
         public void AddressablesLookupMiss_PointsAtTheAddressablesReader(
             string helper, string argument, string expectedSkill, string misroutedSkill)
         {
             var method = typeof(AddressablesSkills).GetMethod(helper, BindingFlags.NonPublic | BindingFlags.Static);
-            Assume.That(method, Is.Not.Null, $"AddressablesSkills.{helper} was renamed or removed.");
+            Assert.That(method, Is.Not.Null, $"AddressablesSkills.{helper} was renamed or removed.");
 
             var payload = method.Invoke(null, new object[] { argument });
             Assert.That(SkillResultHelper.TryGetErrorContext(payload, out var context), Is.True,
@@ -281,6 +300,8 @@ namespace UnitySkills.Tests.Core
             var declared = DeclaredSkillNames(context);
             Assert.That(declared, Has.Some.EqualTo(expectedSkill),
                 $"{helper} does not point at {expectedSkill}: {string.Join(", ", declared)}");
+            Assert.That(context.SuggestedFixes, Has.Some.Matches<SuggestedFix>(fix =>
+                QualifiedFixSkill(fix) == expectedSkill), $"{helper} must give the caller executable arguments.");
             Assert.That(declared, Has.None.EqualTo(misroutedSkill),
                 $"{helper} still offers {misroutedSkill}, which cannot resolve an Addressables settings name.");
 
@@ -295,8 +316,8 @@ namespace UnitySkills.Tests.Core
 
         /// <summary>
         /// The answer for an unknown jobId used to be a flat "…not found", which the classifier's job branch
-        /// turned into job_list plus a line about "the id can't survive a domain reload". Both were wrong:
-        /// these jobs live in YooAssetSkills' own dictionary, invisible to job_list/job_status entirely; and
+        /// turned into job:list plus a line about "the id can't survive a domain reload". Both were wrong:
+        /// these jobs live in YooAssetSkills' own dictionary, invisible to job:list/job:status entirely; and
         /// they're persisted to EditorPrefs and restored after a reload — so the caller was pointed at a table
         /// that could never hold this id, for a reason that doesn't even apply to it.
         /// </summary>
@@ -305,16 +326,17 @@ namespace UnitySkills.Tests.Core
         {
             var method = typeof(YooAssetSkills).GetMethod(
                 "UnknownRuntimeValidationJob", BindingFlags.NonPublic | BindingFlags.Static);
-            Assume.That(method, Is.Not.Null, "YooAssetSkills.UnknownRuntimeValidationJob was renamed or removed.");
+            Assert.That(method, Is.Not.Null, "YooAssetSkills.UnknownRuntimeValidationJob was renamed or removed.");
 
             var payload = method.Invoke(null, new object[] { "deadbeef" });
             Assert.That(SkillResultHelper.TryGetErrorContext(payload, out var context), Is.True);
 
             var declared = DeclaredSkillNames(context);
-            Assert.That(declared, Has.None.EqualTo("job_list"),
-                $"Runtime validation jobs are invisible to job_list: {string.Join(", ", declared)}");
-            Assert.That(declared, Has.None.EqualTo("job_status"));
-            Assert.That(declared, Has.Some.EqualTo("yooasset_runtime_validate_package"));
+            Assert.That(declared, Has.None.EqualTo("job:list"),
+                $"Runtime validation jobs are invisible to job:list: {string.Join(", ", declared)}");
+            Assert.That(declared, Has.None.EqualTo("job:status"));
+            Assert.That(context.SuggestedFixes.Select(QualifiedFixSkill),
+                Is.EquivalentTo(new[] { "yooasset:validation_result", "yooasset:validate_runtime" }));
             Assert.That(context.Message, Does.Not.Contain("do not survive"),
                 "These ids DO survive a domain reload — that claim came from the generic job arm.");
             Assert.That(context.Extra != null && context.Extra.ContainsKey("knownJobIds"), Is.True,
@@ -322,12 +344,12 @@ namespace UnitySkills.Tests.Core
 
             // Canary: the bare classifier must still fail to give correct guidance (which exact skill it gets
             // wrong drifts as the classifier evolves, so it's not pinned down — it used to be pinned to
-            // job_list, and a classifier baseline change caused a false failure). If this ever fails, it means
+            // job:list, and a classifier baseline change caused a false failure). If this ever fails, it means
             // the classifier has learned to route correctly on its own, and the layer-1 override may be
             // redundant — re-evaluate instead of just deleting it.
             var classifierOnly = SkillErrorClassifier.Classify(context.Message)
-                .SuggestedFixes?.Select(fix => fix.skill).ToArray() ?? new string[0];
-            Assert.That(classifierOnly, Has.None.EqualTo("yooasset_runtime_validate_package"),
+                .SuggestedFixes?.Select(QualifiedFixSkill).ToArray() ?? new string[0];
+            Assert.That(classifierOnly, Has.None.EqualTo("yooasset:validate_runtime"),
                 "The bare classifier now produces the correct YooAsset guidance on its own — the " +
                 "layer-1 override may be redundant; re-evaluate before trusting this test.");
         }
@@ -337,6 +359,12 @@ namespace UnitySkills.Tests.Core
                 .Concat((context.SuggestedFixes ?? new List<SuggestedFix>()).Select(fix => fix.skill))
                 .Where(name => !string.IsNullOrEmpty(name))
                 .ToArray();
+
+        private static string QualifiedFixSkill(SuggestedFix fix)
+        {
+            var action = fix.args == null ? null : JObject.FromObject(fix.args)["action"]?.ToString();
+            return string.IsNullOrEmpty(action) ? fix.skill : $"{fix.skill}:{action}";
+        }
 
         // ---------- L5: prefab_set_property couldn't write a Quaternion ----------
 
@@ -358,11 +386,14 @@ namespace UnitySkills.Tests.Core
             {
                 EnsureProbeFolder();
                 var asset = UnityEditor.PrefabUtility.SaveAsPrefabAsset(probe, PrefabProbePath);
-                Assume.That(asset, Is.Not.Null, "Could not create the prefab fixture.");
+                Assert.That(asset, Is.Not.Null, "Could not create the prefab fixture.");
 
-                var response = JObject.Parse(SkillRouter.Execute("prefab_set_property",
-                    "{\"prefabPath\":\"" + PrefabProbePath + "\",\"componentType\":\"Transform\"," +
-                    "\"propertyName\":\"localRotation\",\"value\":\"0,90,0\"}"));
+                var args = new JObject { ["prefabPath"] = PrefabProbePath, ["ops"] = new JArray(new JObject
+                {
+                    ["op"] = "set_serialized_property", ["componentType"] = "Transform",
+                    ["propertyPath"] = "localRotation", ["value"] = "0,90,0"
+                }) };
+                var response = JObject.Parse(SkillActionTestCall.Execute("prefab_edit", args.ToString(Formatting.None)));
                 Assert.That(response["status"]?.ToString(), Is.EqualTo("success"),
                     response.ToString(Formatting.None));
 
@@ -393,7 +424,7 @@ namespace UnitySkills.Tests.Core
         /// The other half of the same fix: for a property type this skill genuinely cannot write from text, it
         /// must say so clearly. "Failed to set value 'x'" blames the value, leaving an uncategorized
         /// SKILL_ERROR + abort, so the agent has no way to tell "reformat your value" apart from "this field
-        /// needs assetReferencePath instead".
+        /// needs assetPath instead".
         /// </summary>
         [Test]
         public void PrefabSetProperty_UnsupportedSerializedType_BlamesTheTypeNotTheValue()
@@ -403,16 +434,19 @@ namespace UnitySkills.Tests.Core
             {
                 EnsureProbeFolder();
                 var asset = UnityEditor.PrefabUtility.SaveAsPrefabAsset(probe, PrefabProbePath);
-                Assume.That(asset, Is.Not.Null, "Could not create the prefab fixture.");
+                Assert.That(asset, Is.Not.Null, "Could not create the prefab fixture.");
 
-                var response = JObject.Parse(SkillRouter.Execute("prefab_set_property",
-                    "{\"prefabPath\":\"" + PrefabProbePath + "\",\"componentType\":\"MeshFilter\"," +
-                    "\"propertyName\":\"m_Mesh\",\"value\":\"Cube\"}"));
+                var args = new JObject { ["prefabPath"] = PrefabProbePath, ["ops"] = new JArray(new JObject
+                {
+                    ["op"] = "set_serialized_property", ["componentType"] = "MeshFilter",
+                    ["propertyPath"] = "m_Mesh", ["value"] = "Cube"
+                }) };
+                var response = JObject.Parse(SkillActionTestCall.Execute("prefab_edit", args.ToString(Formatting.None)));
 
                 Assert.That(response["errorCode"]?.ToString(), Is.EqualTo("SEMANTIC_INVALID"),
                     response.ToString(Formatting.None));
-                Assert.That(response["error"]?.ToString(), Does.Contain("Unsupported serialized property type"));
-                Assert.That(response["error"]?.ToString(), Does.Contain("assetReferencePath"),
+                Assert.That(response["error"]?.ToString(), Does.Contain("Object references"));
+                Assert.That(response["error"]?.ToString(), Does.Contain("assetPath"),
                     "The message must name the parameter that can actually set an object reference.");
             }
             finally
@@ -440,7 +474,7 @@ namespace UnitySkills.Tests.Core
         [Test]
         public void LightGetLightmapSettings_AnswersWithoutALightingSettingsAsset()
         {
-            var response = JObject.Parse(SkillRouter.Execute("light_get_lightmap_settings", "{}"));
+            var response = JObject.Parse(SkillActionTestCall.Execute("lighting", "{\"action\":\"lightmap_settings\"}"));
 
             Assert.That(response["status"]?.ToString(), Is.EqualTo("success"),
                 response.ToString(Formatting.None));
@@ -454,22 +488,22 @@ namespace UnitySkills.Tests.Core
         /// match are what keeps the whitelist from degenerating into "skip everything" — namely a different
         /// failure from a listed skill, and listed wording coming from an unlisted skill.
         /// </summary>
-        [TestCase("netcode_get_manager_info", "NetworkManager not found (name=<any>).", true)]
-        [TestCase("netcode_get_status", "NetworkManager not found.", true)]
-        [TestCase("netcode_get_transport_info", "NetworkTransport not assigned.", true)]
-        [TestCase("netcode_get_spawn_manager_info", "SpawnManager only accessible in PlayMode.", true)]
-        [TestCase("netcode_get_scene_manager_info", "SceneManager info only available in PlayMode.", true)]
-        [TestCase("cinemachine_get_brain_info", "No CinemachineBrain found in the scene.", true)]
-        [TestCase("netcode_get_manager_info", "Object reference not set to an instance of an object", false)]
-        [TestCase("netcode_get_status", "NetworkConfig is corrupt", false)]
+        [TestCase("netcode:get_info", "NetworkManager not found (name=<any>).", true)]
+        [TestCase("netcode:status", "NetworkManager not found.", true)]
+        [TestCase("netcode:transport_info", "NetworkTransport not assigned.", true)]
+        [TestCase("netcode:spawn_manager", "SpawnManager only accessible in PlayMode.", true)]
+        [TestCase("netcode:scene_manager", "SceneManager info only available in PlayMode.", true)]
+        [TestCase("cinemachine_rig:brain", "No CinemachineBrain found in the scene.", true)]
+        [TestCase("netcode:get_info", "Object reference not set to an instance of an object", false)]
+        [TestCase("netcode:status", "NetworkConfig is corrupt", false)]
         [TestCase("light_get_lightmap_settings", "Lightmapping.lightingSettings is null", false)]
-        [TestCase("gameobject_find", "NetworkManager not found.", false)]
+        [TestCase("gameobject", "NetworkManager not found.", false)]
         public void SmokeFixtureWhitelist_MatchesTheFixtureAbsenceShapesOnly(
             string skillName, string error, bool expected)
         {
             var method = typeof(TestSkills).GetMethod(
                 "IsExpectedMissingSceneFixture", BindingFlags.NonPublic | BindingFlags.Static);
-            Assume.That(method, Is.Not.Null, "TestSkills.IsExpectedMissingSceneFixture was renamed or removed.");
+            Assert.That(method, Is.Not.Null, "TestSkills.IsExpectedMissingSceneFixture was renamed or removed.");
 
             var matched = (bool)method.Invoke(null, new object[] { skillName, error });
             Assert.That(matched, Is.EqualTo(expected),
@@ -493,7 +527,7 @@ namespace UnitySkills.Tests.Core
         private const string IndexProbeB = "__dotween_index_probe_b__";
 
         /// <summary>
-        /// <c>dotween_pro_list_animations</c>'s full-scene branch groups <c>FindHelper.FindAll</c>'s results
+        /// <c>dotween:list</c>'s full-scene branch groups <c>FindHelper.FindAll</c>'s results
         /// (explicitly documented as unordered) and hands out an incrementing counter, while every setter
         /// indexes by <c>gameObject.GetComponents(type)</c>. When a GameObject carries multiple
         /// DOTweenAnimation components, the two disagree — in a real project, one GameObject was listed as
@@ -515,7 +549,7 @@ namespace UnitySkills.Tests.Core
                 probe.AddComponent<BoxCollider>();
                 probe.AddComponent<BoxCollider>();
                 var authoritative = probe.GetComponents(typeof(BoxCollider));
-                Assume.That(authoritative.Length, Is.EqualTo(3), "Could not stack three colliders.");
+                Assert.That(authoritative.Length, Is.EqualTo(3), "Could not stack three colliders.");
 
                 var shuffled = authoritative.Reverse().ToList();
                 var pairs = DOTweenSkills.ResolveAuthoritativeIndices(shuffled, typeof(BoxCollider));
@@ -587,14 +621,14 @@ namespace UnitySkills.Tests.Core
         /// skill could never accept should be rejected before the scene is even queried, which is also why
         /// this is observable even on a project without DOTween Pro installed.
         /// </summary>
-        [TestCase("dotween_pro_set_duration", "{\"target\":\"" + DOTweenTargetProbe + "\",\"duration\":-1}")]
-        [TestCase("dotween_pro_set_duration", "{\"target\":\"" + DOTweenTargetProbe + "\",\"duration\":0}")]
-        [TestCase("dotween_pro_set_loops", "{\"target\":\"" + DOTweenTargetProbe + "\",\"loops\":-7}")]
-        [TestCase("dotween_pro_set_loops", "{\"target\":\"" + DOTweenTargetProbe + "\",\"loops\":-2}")]
-        [TestCase("dotween_pro_set_ease", "{\"target\":\"" + DOTweenTargetProbe + "\",\"easeCurveJson\":\"not json\"}")]
+        [TestCase("dotween", "{\"action\":\"set_duration\",\"target\":\"" + DOTweenTargetProbe + "\",\"duration\":-1}")]
+        [TestCase("dotween", "{\"action\":\"set_duration\",\"target\":\"" + DOTweenTargetProbe + "\",\"duration\":0}")]
+        [TestCase("dotween", "{\"action\":\"set_loops\",\"target\":\"" + DOTweenTargetProbe + "\",\"loops\":-7}")]
+        [TestCase("dotween", "{\"action\":\"set_loops\",\"target\":\"" + DOTweenTargetProbe + "\",\"loops\":-2}")]
+        [TestCase("dotween", "{\"action\":\"set_ease\",\"target\":\"" + DOTweenTargetProbe + "\",\"easeCurveJson\":\"not json\"}")]
         public void DOTweenProSetter_OutOfDomainValue_IsRejectedWithSemanticInvalid(string skillName, string body)
         {
-            var response = JObject.Parse(SkillRouter.Execute(skillName, body));
+            var response = JObject.Parse(SkillActionTestCall.Execute(skillName, body));
 
             Assert.That(response["errorCode"]?.ToString(), Is.EqualTo("SEMANTIC_INVALID"),
                 response.ToString(Formatting.None));
@@ -615,9 +649,9 @@ namespace UnitySkills.Tests.Core
         {
             var body = "{\"target\":\"" + DOTweenTargetProbe + "\",\"loops\":0}";
 
-            Assert.That(JObject.Parse(SkillRouter.DryRun("dotween_pro_set_loops", body))["valid"]?.Value<bool>(),
+            Assert.That(JObject.Parse(SkillActionTestCall.DryRun("dotween:set_loops", body))["valid"]?.Value<bool>(),
                 Is.False);
-            var response = JObject.Parse(SkillRouter.Execute("dotween_pro_set_loops", body));
+            var response = JObject.Parse(SkillActionTestCall.Execute("dotween:set_loops", body));
             Assert.That(response["errorCode"]?.ToString(), Is.EqualTo("SEMANTIC_INVALID"),
                 response.ToString(Formatting.None));
         }
@@ -629,7 +663,7 @@ namespace UnitySkills.Tests.Core
         [TestCase("{\"target\":\"" + DOTweenTargetProbe + "\",\"loopType\":\"Yoyo\"}")]
         public void DOTweenProSetLoops_InDomainValue_IsNotRejectedAsSemanticInvalid(string body)
         {
-            var response = JObject.Parse(SkillRouter.Execute("dotween_pro_set_loops", body));
+            var response = JObject.Parse(SkillActionTestCall.Execute("dotween:set_loops", body));
 
             // Without DOTween Pro installed this falls into MISSING_PACKAGE; with it installed, it falls into
             // component-missing / GameObject-missing. Either way, the *value* must never be the one blamed.
@@ -644,27 +678,27 @@ namespace UnitySkills.Tests.Core
         /// meant to set loopType into "and also stop looping". All three now reject — and reject at the
         /// dryRun/schema layer, so the caller knows before anything gets executed.
         /// </summary>
-        [TestCase("dotween_pro_set_duration", "{\"target\":\"" + DOTweenTargetProbe + "\"}", "MISSING_PARAM")]
-        [TestCase("dotween_pro_set_animation_field",
-            "{\"target\":\"" + DOTweenTargetProbe + "\",\"fieldName\":\"id\"}", "MISSING_PARAM")]
+        [TestCase("dotween", "{\"action\":\"set_duration\",\"target\":\"" + DOTweenTargetProbe + "\"}", "MISSING_PARAM")]
+        [TestCase("dotween",
+            "{\"action\":\"configure\",\"target\":\"" + DOTweenTargetProbe + "\",\"fieldName\":\"id\"}", "MISSING_PARAM")]
         // set_loops's two halves are each individually optional, so "neither given" is the group judgment
         // validation returns (SEMANTIC_INVALID), not a per-parameter MISSING_PARAM.
-        [TestCase("dotween_pro_set_loops", "{\"target\":\"" + DOTweenTargetProbe + "\"}", "SEMANTIC_INVALID")]
+        [TestCase("dotween", "{\"action\":\"set_loops\",\"target\":\"" + DOTweenTargetProbe + "\"}", "SEMANTIC_INVALID")]
         public void DOTweenProSetter_OmittedPayload_IsRefusedInsteadOfDefaulted(
             string skillName, string body, string expectedCode)
         {
-            var dry = JObject.Parse(SkillRouter.DryRun(skillName, body));
+            var dry = JObject.Parse(SkillActionTestCall.DryRun(skillName, body));
             Assert.That(dry["valid"]?.Value<bool>(), Is.False,
                 $"{skillName} still dry-runs an omitted payload as valid: {dry.ToString(Formatting.None)}");
 
-            var response = JObject.Parse(SkillRouter.Execute(skillName, body));
+            var response = JObject.Parse(SkillActionTestCall.Execute(skillName, body));
             Assert.That(response["errorCode"]?.ToString(), Is.EqualTo(expectedCode),
                 response.ToString(Formatting.None));
             Assert.That(response["retryStrategy"]?.ToString(), Is.EqualTo("fix_and_retry"));
         }
 
         /// <summary>
-        /// The stagger guard, checked at the helper-function level: <c>dotween_pro_stagger_animations</c>
+        /// The stagger guard, checked at the helper-function level: <c>dotween:stagger</c>
         /// checks the package before the parameters (with no Pro installed it can't add anything anyway), so
         /// the end-to-end rejection can't be observed here — what's pinned down is the guard function the
         /// skill itself calls.
@@ -678,7 +712,7 @@ namespace UnitySkills.Tests.Core
         public void DOTweenNumericGuard_AcceptsOnlyItsDomain(string helper, float value, bool accepted)
         {
             var method = typeof(DOTweenSkills).GetMethod(helper, BindingFlags.NonPublic | BindingFlags.Static);
-            Assume.That(method, Is.Not.Null, $"DOTweenSkills.{helper} was renamed or removed.");
+            Assert.That(method, Is.Not.Null, $"DOTweenSkills.{helper} was renamed or removed.");
 
             var payload = method.Invoke(null, new object[] { value, "baseDelay" });
             if (accepted)
@@ -705,7 +739,7 @@ namespace UnitySkills.Tests.Core
         public void DOTweenLoopsGuard_AcceptsOnlyMinusOneAndPositiveCounts(int loops, bool accepted)
         {
             var method = typeof(DOTweenSkills).GetMethod("InvalidLoopsError", BindingFlags.NonPublic | BindingFlags.Static);
-            Assume.That(method, Is.Not.Null, "DOTweenSkills.InvalidLoopsError was renamed or removed.");
+            Assert.That(method, Is.Not.Null, "DOTweenSkills.InvalidLoopsError was renamed or removed.");
 
             var payload = method.Invoke(null, new object[] { loops });
             if (accepted)
@@ -745,7 +779,7 @@ namespace UnitySkills.Tests.Core
         }
 
         /// <summary>
-        /// <c>dotween_settings_configure</c> advertises support for tweenersCapacity / sequencesCapacity, and
+        /// <c>dotween:configure_settings</c> advertises support for tweenersCapacity / sequencesCapacity, and
         /// on DOTween Pro 1.0.381 that asset has neither. Both writes were only guarded by a bare
         /// <c>if (SetFieldByName(...))</c> that does nothing on the false branch, so the call came back with
         /// <c>success:true, modified:[]</c> — indistinguishable from "accepted, and it was already correct".
@@ -806,7 +840,7 @@ namespace UnitySkills.Tests.Core
         }
 
         /// <summary>
-        /// dotween_settings_validate already reports capacity &lt;= 0 as an issue, so actually writing it in
+        /// dotween:validate_settings already reports capacity &lt;= 0 as an issue, so actually writing it in
         /// would make this package judge its own just-made change as invalid the next time it reads it.
         /// </summary>
         [TestCase(0)]
@@ -899,7 +933,7 @@ namespace UnitySkills.Tests.Core
         public void SequenceSteps_PerStepDurations_BakeLiteralsAndDropTheDeadField()
         {
             var scale = DOTweenSkills.ResolveRuntimeTweenSpec("Transform", "DOScale");
-            Assume.That(scale, Is.Not.Null, "Transform/DOScale is no longer a supported recipe.");
+            Assert.That(scale, Is.Not.Null, "Transform/DOScale is no longer a supported recipe.");
 
             var steps = new List<(string, DOTweenSkills.RuntimeTweenSpec, float)>
             {
@@ -919,7 +953,7 @@ namespace UnitySkills.Tests.Core
         public void SequenceSteps_DefaultRecipe_KeepsTheSerializedDurationField()
         {
             var move = DOTweenSkills.ResolveRuntimeTweenSpec("Transform", "DOMove");
-            Assume.That(move, Is.Not.Null, "Transform/DOMove is no longer a supported recipe.");
+            Assert.That(move, Is.Not.Null, "Transform/DOMove is no longer a supported recipe.");
 
             var steps = new List<(string, DOTweenSkills.RuntimeTweenSpec, float)>
             {
@@ -950,7 +984,7 @@ namespace UnitySkills.Tests.Core
             string targetKind, string tweenKind, string expectedUsing)
         {
             var spec = DOTweenSkills.ResolveRuntimeTweenSpec(targetKind, tweenKind);
-            Assume.That(spec, Is.Not.Null, $"{targetKind}/{tweenKind} is no longer a supported recipe.");
+            Assert.That(spec, Is.Not.Null, $"{targetKind}/{tweenKind} is no longer a supported recipe.");
 
             Assert.That(spec.extraUsing, Is.EqualTo(expectedUsing),
                 $"{targetKind} lives in {(expectedUsing == null ? "UnityEngine" : "UnityEngine.UI")}, " +
@@ -961,7 +995,7 @@ namespace UnitySkills.Tests.Core
         // ---------- B7: HasProperty is not a color guard ----------
 
         /// <summary>
-        /// <c>optimize_find_duplicate_materials</c> uses <c>HasProperty</c> to guard its <c>GetColor</c>, and
+        /// <c>project_optimize:duplicate_materials</c> uses <c>HasProperty</c> to guard its <c>GetColor</c>, and
         /// the former returns true for a property of *any* type — so on the hidden/decal shaders that litter a
         /// URP project, the read still executed, and the engine logged a native "doesn't have a color
         /// property" error for every material. That's a native log rather than a thrown exception, so the
@@ -977,13 +1011,13 @@ namespace UnitySkills.Tests.Core
         public void MaterialColorGuard_DiscriminatesByPropertyTypeNotJustName()
         {
             var probe = FindMaterialProbe();
-            Assume.That(probe.material, Is.Not.Null,
-                "No stock shader with both a Color and a float property was found in this project.");
+            if (probe.material == null)
+                Assert.Ignore("No stock shader with both a Color and a float property was found in this project.");
 
             try
             {
-                Assume.That(probe.material.HasProperty(probe.floatProperty), Is.True,
-                    $"{probe.floatProperty} is not declared by {probe.material.shader.name} in this Unity version.");
+                if (!probe.material.HasProperty(probe.floatProperty))
+                    Assert.Ignore($"{probe.floatProperty} is not declared by {probe.material.shader.name} in this Unity version.");
 
                 Assert.That(OptimizationSkills.HasReadableColor(probe.material, probe.floatProperty), Is.False,
                     $"'{probe.floatProperty}' is a float on {probe.material.shader.name}: the guard must " +

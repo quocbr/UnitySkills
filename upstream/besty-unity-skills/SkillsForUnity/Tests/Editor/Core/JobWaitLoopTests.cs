@@ -47,13 +47,30 @@ namespace UnitySkills.Tests.Core
             Assert.That(sparse["c"], Is.EqualTo("3"));
         }
 
+        [Test]
+        public void ParseQueryString_DecodesPlusAsSpaceWhilePreservingPercentEncodedPlus()
+        {
+            var inputSystem = SkillRouter.ParseQueryString("?intent=input+system&wire=v2");
+            Assert.That(inputSystem["intent"], Is.EqualTo("input system"));
+            Assert.That(inputSystem["wire"], Is.EqualTo("v2"));
+
+            var multiWord = SkillRouter.ParseQueryString("?intent=cinemachine+camera+input+system");
+            Assert.That(multiWord["intent"], Is.EqualTo("cinemachine camera input system"));
+
+            var literalPlus = SkillRouter.ParseQueryString("?intent=c%2B%2B");
+            Assert.That(literalPlus["intent"], Is.EqualTo("c++"));
+
+            var repeated = SkillRouter.ReadQueryValues("?intent=input+system&intent=c%2B%2B", "intent");
+            Assert.That(repeated, Is.EqualTo(new[] { "input system", "c++" }));
+        }
+
         [TestCase("/jobs/abc", null)]
         [TestCase("/jobs/abc", "?recentCount=3")]
         [TestCase("/jobs/abc", "?wait=")]
         [TestCase("/jobs/abc/progress", "?wait=5")]
         [TestCase("/jobs/abc/logs", "?wait=5")]
         [TestCase("/jobs", "?wait=5")]
-        [TestCase("/skill/job_wait", "?wait=5")]
+        [TestCase("/skill/job", "?wait=5")]
         public void TryParseJobWait_LeavesEveryOtherRequestOnTheOldPath(string path, string query)
         {
             Assert.That(SkillsHttpServer.TryParseJobWait(path, query, out _, out _, out _), Is.False);
@@ -217,6 +234,20 @@ namespace UnitySkills.Tests.Core
             Assert.That(body["waitTimedOut"]?.Value<bool>(), Is.False);
             Assert.That(body["resultData"]?["compilation"]?["hasErrors"]?.Value<bool>(), Is.False);
             Assert.That(body["hint"], Is.Null);
+        }
+
+        [TestCase("2026-12-14T14:06:37.5860380Z")]
+        [TestCase("2026-12-14T22:06:37.0000000+08:00")]
+        public void Response_PreservesDateLikeAssertionValues(string literal)
+        {
+            string snapshot = new JObject
+            {
+                ["terminal"] = true,
+                ["resultData"] = new JObject { ["actual"] = literal }
+            }.ToString();
+            var (status, json) = Respond(Run(10, new FakeClock(), _ => Answer(200, snapshot)), reloadPending: false);
+            Assert.That(status, Is.EqualTo(200));
+            Assert.That(json, Does.Contain(literal));
         }
 
         [Test]

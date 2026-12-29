@@ -71,6 +71,29 @@ namespace UnitySkills.Tests.Core
             Assert.That(expected.Matches("Another_Editor", ServingName, ServingPath), Is.False);
         }
 
+        [TestCase("GET", "/health", true)]
+        [TestCase("OPTIONS", "/skills", true)]
+        [TestCase("POST", "/health", false)]
+        [TestCase("POST", "/skill/scene", false)]
+        public void OnlyDiscoveryAndPreflight_SkipTheInstanceCheck(string method, string path, bool expected)
+        {
+            var exempt = typeof(SkillsHttpServer).GetMethod("IsInstanceCheckExempt", BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.That((bool)exempt.Invoke(null, new object[] { method, path }), Is.EqualTo(expected));
+        }
+
+        [TestCase(null, true)]
+        [TestCase("http://localhost:8090", true)]
+        [TestCase("http://127.0.0.1:8090", true)]
+        [TestCase("http://localhost:8091", false)]
+        [TestCase("https://localhost:8090", false)]
+        [TestCase("http://localhost.evil.example:8090", false)]
+        [TestCase("http://evil.example", false)]
+        [TestCase("null", false)]
+        public void OnlyTheServersOwnOrigin_IsTrusted(string origin, bool trusted)
+        {
+            Assert.That(SkillsHttpServer.IsTrustedOrigin(origin, 8090), Is.EqualTo(trusted));
+        }
+
         [Test]
         public void ExpectationAppendedWithASecondQuestionMark_IsStillRead()
         {
@@ -211,7 +234,7 @@ namespace UnitySkills.Tests.Core
             // the same keys as unknown and refuse a request the guard already let through.
             string body = JsonConvert.SerializeObject(new
             {
-                steps = new[] { new { skill = "scene_get_info", args = new { } } },
+                steps = new[] { new { skill = "scene", args = new { action = "get_info" } } },
             });
 
             var (statusCode, responseJson) = ProcessRequest("POST", "/skills/batch",

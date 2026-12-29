@@ -121,6 +121,68 @@ namespace UnitySkills.Tests.Core
             }
         }
 
+        [Test]
+        public void EvaluateManualCheck_CoversFailedUpToDateAndNewerRelease()
+        {
+            var release = new VersionCheckService.ReleaseInfo(
+                "2.5.0",
+                "v2.5.0",
+                "https://github.com/Besty0728/Unity-Skills/releases/tag/v2.5.0");
+
+            Assert.That(VersionCheckService.EvaluateManualCheck(false, null, "2.4.3", out var newer),
+                Is.EqualTo(VersionCheckService.CheckVerdict.Failed));
+            Assert.That(newer, Is.Null);
+
+            Assert.That(VersionCheckService.EvaluateManualCheck(false, release, "2.4.3", out newer),
+                Is.EqualTo(VersionCheckService.CheckVerdict.Failed));
+            Assert.That(newer, Is.Null);
+
+            Assert.That(VersionCheckService.EvaluateManualCheck(true, null, "2.4.3", out newer),
+                Is.EqualTo(VersionCheckService.CheckVerdict.Failed));
+            Assert.That(newer, Is.Null);
+
+            Assert.That(VersionCheckService.EvaluateManualCheck(true, release, "2.5.0", out newer),
+                Is.EqualTo(VersionCheckService.CheckVerdict.UpToDate));
+            Assert.That(newer, Is.Null);
+
+            Assert.That(VersionCheckService.EvaluateManualCheck(true, release, "2.6.0", out newer),
+                Is.EqualTo(VersionCheckService.CheckVerdict.UpToDate));
+            Assert.That(newer, Is.Null);
+
+            Assert.That(VersionCheckService.EvaluateManualCheck(true, release, "2.4.3", out newer),
+                Is.EqualTo(VersionCheckService.CheckVerdict.UpdateAvailable));
+            Assert.That(newer, Is.EqualTo("2.5.0"));
+
+            var invalidRelease = new VersionCheckService.ReleaseInfo("invalid", "invalid", "https://example.invalid");
+            Assert.That(VersionCheckService.EvaluateManualCheck(true, invalidRelease, "2.4.3", out newer),
+                Is.EqualTo(VersionCheckService.CheckVerdict.UpToDate));
+            Assert.That(newer, Is.Null);
+        }
+
+        [Test]
+        public void Workbench_NeverChecksForOrInstallsUpstreamReleases()
+        {
+            Assert.That(SkillInstaller.IsWorkbenchPackage, Is.True, "This package ships the Workbench template.");
+            Assert.That(VersionCheckService.HasUpdate, Is.False);
+            Assert.That(PackageManagerHelper.DetectSelfInstallKind(), Is.EqualTo(PackageManagerHelper.SelfInstallKind.Unsupported));
+            Assert.That(PackageManagerHelper.TryGetSelfPackageRoot(out _), Is.False);
+
+            // Every entry point must refuse synchronously, before any request, worker thread or git process starts.
+            string sha = "pending";
+            VersionCheckService.FetchBetaHeadSha(result => sha = result);
+            Assert.That(sha, Is.Null);
+
+            bool? installed = null;
+            PackageManagerHelper.UpdateSelf(PackageManagerHelper.SelfInstallKind.Stable, "99.0.0", (ok, _) => installed = ok);
+            Assert.That(installed, Is.False);
+
+            LocalUpdateResult check = null, start = null;
+            LocalSelfUpdateService.Check(result => check = result);
+            LocalSelfUpdateService.Start("99.0.0", result => start = result);
+            Assert.That(check?.Outcome, Is.EqualTo(LocalUpdateOutcome.PackageRootNotFound));
+            Assert.That(start?.Outcome, Is.EqualTo(LocalUpdateOutcome.PackageRootNotFound).Or.EqualTo(LocalUpdateOutcome.Busy));
+            Assert.That(LocalSelfUpdateService.IsRunning, Is.False);
+        }
     }
 }
 

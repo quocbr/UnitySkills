@@ -9,13 +9,18 @@ using UnityEditor;
 namespace UnitySkills
 {
     /// <summary>
-    /// Skills Tab — master-detail.
-    /// Left:  search + refresh/validate + category foldouts + per-skill row.
-    /// Right: selected skill detail + JSON param editor + execute/dryRun + result.
+    /// Skills Tab - master-detail.
+    /// Left:  search + refresh/validate + category foldouts + per-skill row + collapsible action rows
+    ///        with independent Read/Write/HighRisk badges and whole-skill or action-level allowlist toggles,
+    ///        plus an enable toggle on categories, skills and actions.
+    /// Right: selected skill/action detail + JSON param editor + execute/dryRun + result.
     /// </summary>
-    public class SkillsTabController
+    public partial class SkillsTabController
     {
         private const string TabUxmlPath = "Packages/com.besty.unity-skills/Editor/UI/Tabs/SkillsTab.uxml";
+
+        private enum ListItemKind { Category, Skill, Action }
+        private enum RiskTier { Read, Write, HighRisk }
 
         private readonly VisualElement _root;
         private readonly UnitySkillsWindow _window;
@@ -29,11 +34,14 @@ namespace UnitySkills
 
         private sealed class SkillsListItem
         {
-            public bool IsCategory;
+            public ListItemKind Kind;
             public string CategoryName;
             public SkillCategory Category;
             public int SkillCount;
             public UnitySkillsWindow.SkillInfo Skill;
+            public SkillRouter.SkillInfo RouterSkill;
+            public SkillActionInfo ActionInfo;
+            public SkillActionInfo[] VisibleActions;
             public string FoldKey;
         }
 
@@ -53,7 +61,10 @@ namespace UnitySkills
         private TokenLevelSliderWidget _tokenLevelWidget;
 
         private string _selectedSkillName;
+        private string _selectedActionName;
         private string _filterText = "";
+        private bool _allowlistRefreshQueued;
+        private IVisualElementScheduledItem _allowlistRefreshItem;
 
         public SkillsTabController(VisualElement root, UnitySkillsWindow window)
         {
@@ -63,14 +74,15 @@ namespace UnitySkills
             var uxml = AssetDatabase.LoadAssetAtPath<VisualTreeAsset>(TabUxmlPath);
             if (uxml == null)
             {
-                Debug.LogError($"[UnitySkills] Failed to load SkillsTab UXML: {TabUxmlPath}");
+                SkillsLogger.LogError($"Failed to load SkillsTab UXML: {TabUxmlPath}");
                 return;
             }
             uxml.CloneTree(_root);
 
             CacheUiReferences();
-            _tokenLevelWidget = new TokenLevelSliderWidget(_root);
+            _tokenLevelWidget = new TokenLevelSliderWidget(_root, _window);
             BindEvents();
+            SkillsModeManager.OnChanged += OnAllowlistChanged;
             RebuildList();
             ShowEmpty();
         }
@@ -137,6 +149,27 @@ namespace UnitySkills
             };
         }
 
+        private void OnAllowlistChanged()
+        {
+            if (_allowlistRefreshQueued || _root == null) return;
+            _allowlistRefreshQueued = true;
+
+            _allowlistRefreshItem?.Pause();
+            _allowlistRefreshItem = EditorUiScheduler.RepeatSafe(_root, 1, () =>
+            {
+                _allowlistRefreshItem?.Pause();
+                _allowlistRefreshItem = null;
+                _allowlistRefreshQueued = false;
+                _skillsList?.RefreshItems();
+                if (!string.IsNullOrEmpty(_selectedSkillName))
+                {
+                    var skill = FindSkill(_selectedSkillName);
+                    if (skill != null)
+                        RelocalizeDetail(skill, ResolveSelectedAction(_selectedSkillName, _selectedActionName));
+                }
+            });
+        }
+
         private void ValidateSkills()
         {
             var issues = SkillRouter.ValidateMetadata();
@@ -149,8 +182,8 @@ namespace UnitySkills
                 SkillsLogger.Log(string.Format(SkillsLocalization.Get("metadata_validation_found"), issues.Count));
                 foreach (var msg in issues)
                 {
-                    if (msg.StartsWith("[ERROR]")) Debug.LogError($"[UnitySkills] {msg}");
-                    else                            Debug.LogWarning($"[UnitySkills] {msg}");
+                    if (msg.StartsWith("[ERROR]")) SkillsLogger.LogError(msg);
+                    else                           SkillsLogger.LogWarning(msg);
                 }
             }
         }
@@ -162,54 +195,95 @@ namespace UnitySkills
             var dict = _window.SkillsByCategory;
             if (dict == null) return;
 
-            // A surface-profile switch (or a token-level preset that changes it) can drop the
-            // selected skill's whole category from the catalog while the detail pane / Run
-            // button stay live on a skill that no longer exists. FindSkill checks the full
-            // catalog rather than the search-filtered rows, so an ordinary search-filter
-            // refresh where the skill still exists (just hidden by the current query) never
-            // trips this and leaves the selection alone.
-            if (!string.IsNullOrEmpty(_selectedSkillName) && FindSkill(_selectedSkillName) == null)
+            if (!string.IsNullOrEmpty(_selectedSkillName))
             {
-                _selectedSkillName = null;
-                ShowEmpty();
+                var found = FindSkill(_selectedSkillName);
+                if (found == null)
+                {
+                    _selectedSkillName = null;
+                    _selectedActionName = null;
+                    ShowEmpty();
+                }
+                else if (!string.IsNullOrEmpty(_selectedActionName) &&
+                         ResolveSelectedAction(_selectedSkillName, _selectedActionName) == null)
+                {
+                    _selectedActionName = null;
+                }
             }
 
             var items = new List<SkillsListItem>();
-
             int totalShown = 0;
             int categoriesShown = 0;
+            bool hasFilter = !string.IsNullOrEmpty(_filterText);
 
             foreach (var kvp in dict.OrderBy(k => k.Key))
             {
-                var filtered = kvp.Value.Where(MatchesFilter).ToList();
-                if (filtered.Count == 0) continue;
+                var matchedSkills = new List<(UnitySkillsWindow.SkillInfo Skill, SkillRouter.SkillInfo RouterSkill, SkillActionInfo[] VisibleActions, SkillActionInfo[] FilteredActions, bool DirectMatch)>();
+
+                foreach (var skill in kvp.Value)
+                {
+                    SkillRouter.TryGetSkill(skill.Name, out var routerSkill);
+                    var visibleActions = CatalogActions(routerSkill);
+
+                    bool directMatch = MatchesSkillFilter(skill);
+                    SkillActionInfo[] filteredActions;
+                    if (!hasFilter || directMatch)
+                        filteredActions = visibleActions;
+                    else
+                        filteredActions = visibleActions.Where(MatchesActionFilter).ToArray();
+
+                    if (directMatch || filteredActions.Length > 0)
+                        matchedSkills.Add((skill, routerSkill, visibleActions, filteredActions, directMatch));
+                }
+
+                if (matchedSkills.Count == 0) continue;
 
                 categoriesShown++;
-                totalShown += filtered.Count;
+                totalShown += matchedSkills.Count;
 
                 string foldKey = $"UnitySkills_Foldout_{kvp.Key}";
                 items.Add(new SkillsListItem
                 {
-                    IsCategory = true,
+                    Kind = ListItemKind.Category,
                     CategoryName = kvp.Key,
-                    Category = filtered[0].Category,
-                    SkillCount = filtered.Count,
+                    Category = matchedSkills[0].Skill.Category,
+                    SkillCount = matchedSkills.Count,
                     FoldKey = foldKey,
                 });
 
-                // The old implementation created a VisualElement for every skill, even when
-                // most rows were below the fold. Maximum exposes the full skill surface, so a
-                // normal resize could force hundreds of text rows through Yoga on every width
-                // change. Keep the same foldout semantics but only materialize visible rows via
-                // ListView's fixed-height virtualization.
-                if (EditorPrefs.GetBool(foldKey, false))
+                if (hasFilter || EditorPrefs.GetBool(foldKey, false))
                 {
-                    foreach (var skill in filtered)
+                    foreach (var entry in matchedSkills)
                     {
+                        string skillFoldKey = $"UnitySkills_SkillFoldout_{entry.Skill.Name}";
+                        bool hasActions = entry.VisibleActions.Length > 0;
+
                         items.Add(new SkillsListItem
                         {
-                            Skill = skill,
+                            Kind = ListItemKind.Skill,
+                            Skill = entry.Skill,
+                            RouterSkill = entry.RouterSkill,
+                            VisibleActions = entry.VisibleActions,
+                            FoldKey = skillFoldKey,
                         });
+
+                        bool expandActions = hasActions && (
+                            (hasFilter && !entry.DirectMatch) ||
+                            EditorPrefs.GetBool(skillFoldKey, false));
+                        if (expandActions)
+                        {
+                            foreach (var action in entry.FilteredActions)
+                            {
+                                items.Add(new SkillsListItem
+                                {
+                                    Kind = ListItemKind.Action,
+                                    Skill = entry.Skill,
+                                    RouterSkill = entry.RouterSkill,
+                                    ActionInfo = action,
+                                    VisibleActions = entry.VisibleActions,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -225,13 +299,32 @@ namespace UnitySkills
             }
         }
 
-        private bool MatchesFilter(UnitySkillsWindow.SkillInfo skill)
+        private bool MatchesSkillFilter(UnitySkillsWindow.SkillInfo skill)
         {
             if (string.IsNullOrEmpty(_filterText)) return true;
             if (!string.IsNullOrEmpty(skill.Name) &&
                 skill.Name.ToLowerInvariant().Contains(_filterText)) return true;
             if (!string.IsNullOrEmpty(skill.Description) &&
                 skill.Description.ToLowerInvariant().Contains(_filterText)) return true;
+            var localized = SkillsLocalization.GetSkillDescription(skill.Name, skill.Description);
+            if (!string.IsNullOrEmpty(localized) &&
+                localized.ToLowerInvariant().Contains(_filterText)) return true;
+            return false;
+        }
+
+        private bool MatchesActionFilter(SkillActionInfo action)
+        {
+            if (action == null) return false;
+            if (string.IsNullOrEmpty(_filterText)) return true;
+            if (!string.IsNullOrEmpty(action.Action) &&
+                action.Action.ToLowerInvariant().Contains(_filterText)) return true;
+            if (!string.IsNullOrEmpty(action.PermissionKey) &&
+                action.PermissionKey.ToLowerInvariant().Contains(_filterText)) return true;
+            if (!string.IsNullOrEmpty(action.Description) &&
+                action.Description.ToLowerInvariant().Contains(_filterText)) return true;
+            var localized = SkillsLocalization.GetActionDescription(action);
+            if (!string.IsNullOrEmpty(localized) &&
+                localized.ToLowerInvariant().Contains(_filterText)) return true;
             return false;
         }
 
@@ -265,12 +358,43 @@ namespace UnitySkills
             row.RegisterCallback<ClickEvent>(_ =>
             {
                 var listItem = row.userData as SkillsListItem;
-                if (listItem?.Skill != null) OnSkillSelected(listItem.Skill);
+                if (listItem == null || listItem.Skill == null) return;
+                if (listItem.Kind == ListItemKind.Action && listItem.ActionInfo != null)
+                    OnActionSelected(listItem.Skill, listItem.RouterSkill, listItem.ActionInfo);
+                else
+                    OnSkillSelected(listItem.Skill, listItem.RouterSkill);
             });
+
+            var chevronBtn = new Button { name = "skill-chevron-btn" };
+            chevronBtn.AddToClassList("skill-row__chevron-btn");
+            chevronBtn.Add(VectorGlyphs.Disclosure(false, "skill-chevron"));
+            chevronBtn.RegisterCallback<ClickEvent>(evt =>
+            {
+                evt.StopPropagation();
+                ToggleSkillFoldout(row.userData as SkillsListItem);
+            });
+            row.Add(chevronBtn);
+
+            var chevronSpacer = new VisualElement { name = "skill-chevron-spacer" };
+            chevronSpacer.AddToClassList("skill-row__chevron-spacer");
+            row.Add(chevronSpacer);
+
+            var allowToggle = new Toggle { name = "skill-allow-toggle" };
+            allowToggle.AddToClassList("skill-allow-toggle");
+            allowToggle.RegisterCallback<ClickEvent>(evt => evt.StopPropagation());
+            allowToggle.RegisterValueChangedCallback(evt =>
+            {
+                OnAllowlistToggleChanged(row.userData as SkillsListItem, allowToggle, evt.newValue);
+            });
+            row.Add(allowToggle);
 
             var skillName = new Label { name = "skill-name" };
             skillName.AddToClassList("skill-row__name");
             row.Add(skillName);
+
+            var actionCount = new Label { name = "skill-action-count" };
+            actionCount.AddToClassList("skill-row__count");
+            row.Add(actionCount);
 
             var badge = new Label { name = "skill-risk-badge" };
             badge.AddToClassList("risk-badge");
@@ -278,7 +402,7 @@ namespace UnitySkills
             row.Add(MakeEnableToggle("skill-enable", enabled =>
             {
                 if (row.userData is SkillsListItem entry)
-                    SkillsSurfaceProfile.SetSkillDisabled(entry.Skill.Name, !enabled);
+                    SkillsSurfaceProfile.SetSkillDisabled(entry.ActionInfo?.PermissionKey ?? entry.Skill.Name, !enabled);
             }));
             item.Add(row);
 
@@ -304,7 +428,7 @@ namespace UnitySkills
             var row = element.Q<VisualElement>("skills-list-skill");
             if (header == null || row == null) return;
 
-            bool isCategory = listItem.IsCategory;
+            bool isCategory = listItem.Kind == ListItemKind.Category;
             header.SetVisible(isCategory);
             row.SetVisible(!isCategory);
 
@@ -314,234 +438,175 @@ namespace UnitySkills
                 var chevron = header.Q("category-chevron");
                 var nameLabel = header.Q<Label>("category-name");
                 var countLabel = header.Q<Label>("category-count");
-                bool expanded = EditorPrefs.GetBool(listItem.FoldKey, false);
+                bool expanded = !string.IsNullOrEmpty(_filterText) || EditorPrefs.GetBool(listItem.FoldKey, false);
                 VectorGlyphs.SetOpen(chevron, expanded);
                 if (nameLabel != null) nameLabel.text = listItem.CategoryName;
                 if (countLabel != null) countLabel.text = listItem.SkillCount.ToString();
-                var toggle = header.Q<Toggle>("category-enable");
-                toggle.tooltip = SkillsLocalization.Get("skills_toggle_category");
-                toggle.SetValueWithoutNotify(!SkillsSurfaceProfile.IsCategoryDisabled(listItem.Category));
+                var categoryToggle = header.Q<Toggle>("category-enable");
+                categoryToggle.tooltip = SkillsLocalization.Get("skills_toggle_category");
+                categoryToggle.SetValueWithoutNotify(!SkillsSurfaceProfile.IsCategoryDisabled(listItem.Category));
                 return;
             }
 
             row.userData = listItem;
             var skill = listItem.Skill;
+            var routerSkill = listItem.RouterSkill;
+            var chevronBtn = row.Q<Button>("skill-chevron-btn");
+            var chevronIcon = row.Q("skill-chevron");
+            var chevronSpacer = row.Q<VisualElement>("skill-chevron-spacer");
+            var allowToggle = row.Q<Toggle>("skill-allow-toggle");
             var skillName = row.Q<Label>("skill-name");
+            var actionCount = row.Q<Label>("skill-action-count");
             var badge = row.Q<Label>("skill-risk-badge");
-            bool highRisk = IsHighRisk(skill);
-            if (skillName != null) skillName.text = skill.Name;
-            if (badge != null)
+
+            bool isActionRow = listItem.Kind == ListItemKind.Action && listItem.ActionInfo != null;
+            bool isMultiActionParent = !isActionRow && listItem.VisibleActions != null && listItem.VisibleActions.Length > 0;
+
+            row.EnableInClassList("skill-row--action", isActionRow);
+            chevronBtn?.SetVisible(isMultiActionParent);
+            chevronSpacer?.SetVisible(!isMultiActionParent && !isActionRow);
+
+            // Under a disabled skill or group the toggle is locked but keeps showing the row's own state.
+            var enableToggle = row.Q<Toggle>("skill-enable");
+            enableToggle.tooltip = SkillsLocalization.Get("skills_toggle_skill");
+            enableToggle.SetValueWithoutNotify(!SkillsSurfaceProfile.IsSkillDisabled(
+                isActionRow ? listItem.ActionInfo.PermissionKey : skill.Name));
+            enableToggle.SetEnabled(!SkillsSurfaceProfile.IsCategoryDisabled(skill.Category) &&
+                !(isActionRow && SkillsSurfaceProfile.IsSkillDisabled(skill.Name)));
+
+            if (isMultiActionParent)
             {
-                badge.text = highRisk ? SkillsLocalization.Get("skills_tag_danger") : "";
-                badge.SetVisible(highRisk);
+                bool expanded = EditorPrefs.GetBool(listItem.FoldKey, false);
+                VectorGlyphs.SetOpen(chevronIcon, expanded);
             }
-            var skillToggle = row.Q<Toggle>("skill-enable");
-            skillToggle.tooltip = SkillsLocalization.Get("skills_toggle_skill");
-            skillToggle.SetValueWithoutNotify(!SkillsSurfaceProfile.IsSkillDisabled(skill.Name));
-            skillToggle.SetEnabled(!SkillsSurfaceProfile.IsCategoryDisabled(skill.Category));
-            row.EnableInClassList("selected", skill.Name == _selectedSkillName);
+
+            if (isActionRow)
+            {
+                var action = listItem.ActionInfo;
+                if (skillName != null)
+                {
+                    skillName.text = action.Action;
+                    skillName.tooltip = SkillsLocalization.GetActionDescription(action);
+                }
+                actionCount?.SetVisible(false);
+                ApplyRiskBadge(badge, ClassifyActionRisk(action));
+
+                if (allowToggle != null)
+                {
+                    bool wholeAllowed = SkillsModeManager.IsExactInAllowlist(skill.Name);
+                    bool exactAllowed = SkillsModeManager.IsExactInAllowlist(action.PermissionKey);
+                    allowToggle.SetValueWithoutNotify(wholeAllowed || exactAllowed);
+                    allowToggle.SetEnabled(!wholeAllowed);
+                    allowToggle.tooltip = wholeAllowed
+                        ? string.Format(SkillsLocalization.Get("skills_allowlist_whole_skill_tip"), skill.Name)
+                        : string.Format(SkillsLocalization.Get("skills_allowlist_toggle_tip"), action.PermissionKey);
+                }
+
+                bool selected = string.Equals(skill.Name, _selectedSkillName, StringComparison.OrdinalIgnoreCase) &&
+                                string.Equals(action.Action, _selectedActionName, StringComparison.OrdinalIgnoreCase);
+                row.EnableInClassList("selected", selected);
+            }
+            else
+            {
+                if (skillName != null)
+                {
+                    skillName.text = skill.Name;
+                    skillName.tooltip = SkillsLocalization.GetSkillDescription(skill.Name, skill.Description);
+                }
+                if (actionCount != null)
+                {
+                    actionCount.SetVisible(isMultiActionParent);
+                    if (isMultiActionParent)
+                        actionCount.text = string.Format(
+                            SkillsLocalization.Get("skills_actions_count_fmt"),
+                            listItem.VisibleActions.Length);
+                }
+
+                RiskTier tier = isMultiActionParent
+                    ? ClassifyMaxActionRisk(listItem.VisibleActions)
+                    : ClassifySkillRisk(skill, routerSkill);
+                ApplyRiskBadge(badge, tier);
+
+                if (allowToggle != null)
+                {
+                    bool wholeAllowed = SkillsModeManager.IsExactInAllowlist(skill.Name);
+                    allowToggle.SetValueWithoutNotify(wholeAllowed);
+                    allowToggle.SetEnabled(true);
+                    allowToggle.tooltip = string.Format(SkillsLocalization.Get("skills_allowlist_toggle_tip"), skill.Name);
+                }
+
+                bool selected = string.Equals(skill.Name, _selectedSkillName, StringComparison.OrdinalIgnoreCase) &&
+                                string.IsNullOrEmpty(_selectedActionName);
+                row.EnableInClassList("selected", selected);
+            }
+        }
+
+        private void OnAllowlistToggleChanged(SkillsListItem item, Toggle toggle, bool newValue)
+        {
+            if (item == null || item.Skill == null) return;
+
+            bool isActionRow = item.Kind == ListItemKind.Action && item.ActionInfo != null;
+            string permissionKey = isActionRow ? item.ActionInfo.PermissionKey : item.Skill.Name;
+
+            if (isActionRow && SkillsModeManager.IsExactInAllowlist(item.Skill.Name))
+            {
+                toggle.SetValueWithoutNotify(true);
+                return;
+            }
+
+            if (newValue)
+            {
+                bool highRisk = isActionRow
+                    ? SkillsModeManager.IsForbiddenInSemi(item.ActionInfo)
+                    : (item.VisibleActions != null && item.VisibleActions.Length > 0
+                        ? item.VisibleActions.Any(SkillsModeManager.IsForbiddenInSemi)
+                        : (item.RouterSkill != null
+                            ? SkillsModeManager.IsForbiddenInSemi(item.RouterSkill)
+                            : IsHighRisk(item.Skill)));
+
+                if (highRisk)
+                {
+                    string title = SkillsLocalization.Get("perm_picker_confirm_title");
+                    string msg = string.Format(
+                        SkillsLocalization.Get("perm_picker_confirm_msg"),
+                        1, permissionKey, 1);
+                    string ok = SkillsLocalization.Get("perm_picker_confirm_ok");
+                    string cancel = SkillsLocalization.Get("perm_picker_confirm_cancel");
+                    if (!EditorUtility.DisplayDialog(title, msg, ok, cancel))
+                    {
+                        toggle.SetValueWithoutNotify(false);
+                        return;
+                    }
+                }
+
+                if (isActionRow)
+                    SkillsModeManager.AddToAllowlist(item.Skill.Name, item.ActionInfo.Action);
+                else
+                    SkillsModeManager.AddToAllowlist(item.Skill.Name);
+            }
+            else
+            {
+                if (isActionRow)
+                    SkillsModeManager.RemoveFromAllowlist(item.Skill.Name, item.ActionInfo.Action);
+                else
+                    SkillsModeManager.RemoveFromAllowlist(item.Skill.Name);
+            }
         }
 
         private void ToggleCategory(SkillsListItem category)
         {
-            if (category == null || !category.IsCategory) return;
+            if (category == null || category.Kind != ListItemKind.Category) return;
             bool expanded = EditorPrefs.GetBool(category.FoldKey, false);
             EditorPrefs.SetBool(category.FoldKey, !expanded);
             RebuildList();
         }
 
-        private bool IsHighRisk(UnitySkillsWindow.SkillInfo skill)
+        private void ToggleSkillFoldout(SkillsListItem item)
         {
-            var attr = skill.Method?.GetCustomAttribute<UnitySkillAttribute>();
-            if (attr == null) return false;
-            if (attr.RiskLevel == "high") return true;
-            if ((attr.Operation & SkillOperation.Delete) != 0) return true;
-            return false;
-        }
-
-        private void OnSkillSelected(UnitySkillsWindow.SkillInfo skill)
-        {
-            if (skill == null) return;
-            _selectedSkillName = skill.Name;
-            _skillsList?.RefreshItems();
-
-            PopulateDetail(skill, _window.BuildDefaultParams(skill.Method));
-        }
-
-        /// <summary>
-        /// Redraws the rows from the window's catalog after the catalog itself changed underneath
-        /// us — currently a surface-profile switch, which adds or removes whole modules at once.
-        /// The window rebuilds its catalog first, then calls this.
-        /// </summary>
-        public void RefreshCatalog()
-        {
+            if (item == null || item.Kind != ListItemKind.Skill || string.IsNullOrEmpty(item.FoldKey)) return;
+            bool expanded = EditorPrefs.GetBool(item.FoldKey, false);
+            EditorPrefs.SetBool(item.FoldKey, !expanded);
             RebuildList();
-            UpdateSkillActions(FindSkill(_selectedSkillName));
-        }
-
-        /// <summary>External API — called by main window for SelectTestSkill.</summary>
-        public void SelectSkillByName(string skillName, string defaultParams)
-        {
-            var skill = FindSkill(skillName);
-            if (skill == null) return;
-            _selectedSkillName = skillName;
-            // Refresh row highlight in case category is collapsed/filter hides it
-            RebuildList();
-            PopulateDetail(skill, defaultParams);
-        }
-
-        private UnitySkillsWindow.SkillInfo FindSkill(string name)
-        {
-            var dict = _window.SkillsByCategory;
-            if (dict == null || string.IsNullOrEmpty(name)) return null;
-            foreach (var list in dict.Values)
-            foreach (var s in list)
-                if (s.Name == name) return s;
-            return null;
-        }
-
-        private void PopulateDetail(UnitySkillsWindow.SkillInfo skill, string defaultParams)
-        {
-            _emptyLabel.SetVisible(false);
-            _detailContent.SetVisible(true);
-
-            if (_skillTitle != null) _skillTitle.text = skill.Name;
-            RelocalizeDetail(skill);
-
-            if (_paramsField != null) _paramsField.value = defaultParams ?? "{}";
-            if (_resultField != null) _resultField.value = "";
-            ClearResultError();
-            UpdateSkillActions(skill);
-        }
-
-        private void UpdateSkillActions(UnitySkillsWindow.SkillInfo skill)
-        {
-            if (skill == null) return;
-            bool disabled = SkillsSurfaceProfile.IsDisabledByUser(skill.Name, skill.Category);
-            var attr = skill.Method?.GetCustomAttribute<UnitySkillAttribute>();
-            _execBtn?.SetEnabled(!disabled);
-            _dryRunBtn?.SetEnabled(!disabled && (attr == null || attr.SupportsDryRun));
-            if (_execBtn != null)
-                _execBtn.tooltip = disabled ? SkillsLocalization.Get("skills_disabled_by_user") : null;
-        }
-
-        /// <summary>
-        /// Re-resolves the description and tags for the currently displayed skill. Split out of
-        /// <see cref="PopulateDetail"/> so a language switch can refresh this text without touching
-        /// the params field or a result the user has not cleared yet.
-        /// </summary>
-        private void RelocalizeDetail(UnitySkillsWindow.SkillInfo skill)
-        {
-            // Description: prefer localized description by skill name key
-            string desc = SkillsLocalization.Get(skill.Name);
-            if (desc == skill.Name) desc = skill.Description;
-            if (_skillDesc != null) _skillDesc.text = desc ?? "";
-
-            if (_skillMeta != null)
-            {
-                _skillMeta.Clear();
-                var attr = skill.Method?.GetCustomAttribute<UnitySkillAttribute>();
-                if (attr != null)
-                {
-                    var catTag = new Label(attr.Category.ToString());
-                    catTag.AddToClassList("tag");
-                    _skillMeta.Add(catTag);
-
-                    if (IsHighRisk(skill))
-                    {
-                        var risk = new Label(SkillsLocalization.Get("skills_tag_danger"));
-                        risk.AddToClassList("tag");
-                        risk.AddToClassList("tag-danger");
-                        _skillMeta.Add(risk);
-                    }
-                }
-            }
-        }
-
-        private void ShowEmpty()
-        {
-            _emptyLabel.SetVisible(true);
-            _detailContent.SetVisible(false);
-        }
-
-        private void Execute(bool dryRun)
-        {
-            if (string.IsNullOrEmpty(_selectedSkillName) || _paramsField == null) return;
-
-            string json = _paramsField.value ?? "{}";
-
-            if (dryRun)
-            {
-                // Inject "dryRun": true into the JSON payload (simple heuristic).
-                json = InjectDryRun(json);
-            }
-
-            string result = SkillRouter.Execute(_selectedSkillName, json);
-            if (_resultField != null) _resultField.value = result ?? "";
-
-            // Heuristic error detection — color the result block
-            ClearResultError();
-            if (!string.IsNullOrEmpty(result) &&
-                (result.Contains("\"ok\": false") || result.Contains("\"error\"")))
-            {
-                if (_resultField != null) _resultField.AddToClassList("error");
-            }
-        }
-
-        private void ClearResultError()
-        {
-            if (_resultField != null) _resultField.RemoveFromClassList("error");
-        }
-
-        private static string InjectDryRun(string json)
-        {
-            if (string.IsNullOrWhiteSpace(json)) return "{ \"dryRun\": true }";
-            var trimmed = json.TrimEnd();
-            int idx = trimmed.LastIndexOf('}');
-            if (idx < 0) return json; // malformed — caller will get a clear error from router
-
-            string body = trimmed.Substring(0, idx).TrimEnd();
-            bool needsComma = body.Length > 0 && body[body.Length - 1] != '{';
-            string sep = needsComma ? "," : "";
-            return body + sep + "\n  \"dryRun\": true\n}";
-        }
-
-        public void RefreshLocalization()
-        {
-            if (_searchField != null)
-            {
-                // TextField has no native placeholder; use tooltip
-                _searchField.tooltip = SkillsLocalization.Get("skills_search_placeholder");
-            }
-            if (_paramsLabel != null) _paramsLabel.text = SkillsLocalization.Get("skills_detail_params_label");
-            if (_execBtn != null)     _execBtn.text     = SkillsLocalization.Get("skills_detail_execute");
-            if (_dryRunBtn != null)   _dryRunBtn.text   = SkillsLocalization.Get("skills_detail_dryrun");
-            if (_clearBtn != null)    _clearBtn.text    = SkillsLocalization.Get("skills_detail_clear");
-            if (_resultLabel != null) _resultLabel.text = SkillsLocalization.Get("skills_detail_result_label");
-            if (_emptyLabel != null)  _emptyLabel.text  = SkillsLocalization.Get("skills_detail_empty");
-            _tokenLevelWidget?.RefreshTokenLevelLocalization();
-
-            // Rebuild list to refresh badge texts in active language
-            RebuildList();
-
-            // The selected skill's description/tags were resolved once at selection time; re-resolve
-            // them here rather than leaving them frozen in whichever language was active back then.
-            // Params/result fields are left untouched -- the user may be mid-edit.
-            if (!string.IsNullOrEmpty(_selectedSkillName))
-            {
-                var skill = FindSkill(_selectedSkillName);
-                if (skill != null)
-                {
-                    RelocalizeDetail(skill);
-                    UpdateSkillActions(skill);
-                }
-            }
-        }
-
-        public void Dispose()
-        {
-            _tokenLevelWidget?.Dispose();
-            _tokenLevelWidget = null;
         }
     }
 }

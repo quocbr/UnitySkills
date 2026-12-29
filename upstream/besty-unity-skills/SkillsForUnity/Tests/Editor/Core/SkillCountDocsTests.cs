@@ -77,9 +77,15 @@ namespace UnitySkills.Tests.Core
             if (root == null)
                 Assert.Ignore("The repository root (README.md) is not beside the installed package.");
 
-            var perCategory = SkillRouter.GetAllSkillsSnapshotUnfiltered()
+            var perCategory = Enum.GetValues(typeof(SkillCategory)).Cast<SkillCategory>()
+                .Where(category => category != SkillCategory.Uncategorized)
+                .ToDictionary(category => category.ToString(), _ => 0, StringComparer.Ordinal);
+            var registered = SkillRouter.GetAllSkillsSnapshotUnfiltered()
+                .Where(s => s.Category != SkillCategory.Uncategorized)
                 .GroupBy(s => s.Category.ToString())
                 .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+            foreach (var pair in registered)
+                perCategory[pair.Key] = pair.Value;
             var issues = new List<string>();
             foreach (var readme in new[] { "README.md", "README_CN.md" })
                 issues.AddRange(CompareCategoryTable(readme, File.ReadAllText(Path.Combine(root, readme)), perCategory));
@@ -171,11 +177,12 @@ namespace UnitySkills.Tests.Core
         private static Dictionary<Quantity, int> RegistryCounts(string root)
         {
             var skills = SkillRouter.GetAllSkillsSnapshotUnfiltered();
-            var sourceFiles = Directory.GetFiles(Path.Combine(root, "SkillsForUnity", "Editor", "Skills"), "*Skills.cs").Length;
+            var sourceFiles = Directory.GetFiles(Path.Combine(root, "SkillsForUnity", "Editor", "Skills"), "*Skills.cs", SearchOption.AllDirectories).Length;
             return new Dictionary<Quantity, int>
             {
                 [Quantity.Skills] = skills.Select(s => s.Name).Distinct(StringComparer.Ordinal).Count(),
-                [Quantity.Categories] = skills.Select(s => s.Category).Distinct().Count(),
+                [Quantity.Categories] = Enum.GetValues(typeof(SkillCategory)).Cast<SkillCategory>()
+                    .Count(category => category != SkillCategory.Uncategorized),
                 [Quantity.SourceFiles] = sourceFiles,
             };
         }

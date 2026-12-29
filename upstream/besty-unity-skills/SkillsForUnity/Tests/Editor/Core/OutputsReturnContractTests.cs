@@ -76,7 +76,9 @@ namespace UnitySkills.Tests.Core
 
             foreach (var skill in LoadCodeSkills().OrderBy(x => x.Name, StringComparer.Ordinal))
             {
-                if (skill.Outputs == null || skill.Outputs.Length == 0)
+                bool hasSkillOutputs = skill.Outputs != null && skill.Outputs.Length > 0;
+                bool hasActionOutputs = skill.ActionOutputs != null && skill.ActionOutputs.Count > 0;
+                if (!hasSkillOutputs && !hasActionOutputs)
                 {
                     continue;
                 }
@@ -101,8 +103,6 @@ namespace UnitySkills.Tests.Core
                     actual.UnionWith(implementation.File.ReturnKeys(implementation));
                 }
 
-                checkedCount++;
-
                 if (actual.Count == 0)
                 {
                     issues.Add($"解析不出任何返回键: `{skill.Name}` ({owner}.{skill.Method.Name})" +
@@ -110,11 +110,29 @@ namespace UnitySkills.Tests.Core
                     continue;
                 }
 
-                foreach (var ghost in GhostOutputs(skill.Outputs, actual))
+                if (hasSkillOutputs)
                 {
-                    issues.Add($"幽灵输出键: `{skill.Name}.{ghost}` ({owner}.{skill.Method.Name}) —— " +
-                               $"成功路径返回的是 {{{string.Join(", ", actual.OrderBy(x => x, StringComparer.Ordinal))}}}；" +
-                               "按 Outputs 规划 $ref 的 agent 会等到一个永不出现的字段");
+                    checkedCount++;
+                    foreach (var ghost in GhostOutputs(skill.Outputs, actual))
+                    {
+                        issues.Add($"幽灵输出键: `{skill.Name}.{ghost}` ({owner}.{skill.Method.Name}) —— " +
+                                   $"成功路径返回的是 {{{string.Join(", ", actual.OrderBy(x => x, StringComparer.Ordinal))}}}；" +
+                                   "按 Outputs 规划 $ref 的 agent 会等到一个永不出现的字段");
+                    }
+                }
+
+                if (hasActionOutputs)
+                {
+                    foreach (var kv in skill.ActionOutputs.OrderBy(x => x.Key, StringComparer.Ordinal))
+                    {
+                        checkedCount++;
+                        foreach (var ghost in GhostOutputs(kv.Value, actual))
+                        {
+                            issues.Add($"幽灵输出键: `{skill.Name}:{kv.Key}.{ghost}` ({owner}.{skill.Method.Name}) —— " +
+                                       $"成功路径返回的是 {{{string.Join(", ", actual.OrderBy(x => x, StringComparer.Ordinal))}}}；" +
+                                       "按 Outputs 规划 $ref 的 agent 会等到一个永不出现的字段");
+                        }
+                    }
                 }
             }
 
@@ -136,20 +154,29 @@ namespace UnitySkills.Tests.Core
             var index = new MethodIndex(LoadSkillSources());
 
             // A direct return new { ... }
-            AssertParsedKeys(index, "GameObjectSkills", "GameObjectCreate",
-                "name", "instanceId", "path", "parent", "position");
+            AssertParsedKeys(index, "LightSkills", "LightCreate",
+                "name", "instanceId", "lightType", "position", "intensity");
 
             // return BatchExecutor.Execute(...): envelope + per-item object
-            AssertParsedKeys(index, "GameObjectSkills", "GameObjectCreateBatch",
+            AssertParsedKeys(index, "LightSkills", "LightSetPropertiesBatch",
                 "totalItems", "successCount", "failCount", "results");
 
             // Dictionary<string, object> per-key assignment + assignment inside a helper
-            AssertParsedKeys(index, "ScriptSkills", "ScriptCreate",
+            AssertParsedKeys(index, "ScriptSkills", "CreateSingle",
                 "status", "path", "jobId", "className", "namespaceName");
 
+            // JObject indexer initializers in a helper returned through the prefab reader.
+            AssertParsedKeys(index, "PrefabAssetEditor", "DescribeNode", "gameObject", "gameObjectPath");
+
             // Nested keys inside a cross-file helper (RenderPipelineSkillsCommon.DescribeVolumeComponent)
-            AssertParsedKeys(index, "PostProcessSkills", "PostProcessGetEffect",
+            AssertParsedKeys(index, "PostProcessSkills", "EffectResponse",
                 "effectType", "parameters");
+
+            // A predeclared local assigned a cross-file helper result in a conditional branch.
+            AssertParsedKeys(index, "DecalSkills", "ManageDecal", "renderer", "feature");
+
+            // An unqualified call to a helper declared in another part of the same skill class.
+            AssertParsedKeys(index, "AnimatorSkills", "ManageAnimator", "clipPath", "curves", "events", "tree");
         }
 
         /// <summary>
@@ -220,6 +247,7 @@ namespace UnitySkills.Tests.Core
             public string Name;
             public MethodInfo Method;
             public string[] Outputs;
+            public Dictionary<string, string[]> ActionOutputs;
         }
 
         private static List<CodeSkill> LoadCodeSkills()
@@ -237,7 +265,26 @@ namespace UnitySkills.Tests.Core
                         continue;
                     }
 
-                    result.Add(new CodeSkill { Name = attr.Name, Method = method, Outputs = attr.Outputs });
+                    Dictionary<string, string[]> actionOutputs = null;
+                    foreach (var actionAttr in method.GetCustomAttributes<SkillActionAttribute>())
+                    {
+                        if (string.IsNullOrWhiteSpace(actionAttr.Action) ||
+                            actionAttr.Outputs == null || actionAttr.Outputs.Length == 0)
+                        {
+                            continue;
+                        }
+                        if (actionOutputs == null)
+                            actionOutputs = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+                        actionOutputs[actionAttr.Action] = actionAttr.Outputs;
+                    }
+
+                    result.Add(new CodeSkill
+                    {
+                        Name = attr.Name,
+                        Method = method,
+                        Outputs = attr.Outputs,
+                        ActionOutputs = actionOutputs
+                    });
                 }
             }
 
@@ -254,7 +301,7 @@ namespace UnitySkills.Tests.Core
             var root = GetSkillsSourceRoot();
             Assert.That(Directory.Exists(root), Is.True, $"技能源码目录不存在: {root}");
 
-            var files = Directory.GetFiles(root, "*.cs")
+            var files = Directory.GetFiles(root, "*.cs", SearchOption.AllDirectories)
                 .OrderBy(x => x, StringComparer.Ordinal)
                 .Select(x => new SourceFile(x))
                 .ToList();
@@ -924,7 +971,8 @@ namespace UnitySkills.Tests.Core
                         continue;
                     }
 
-                    keys.UnionWith(typeName.IndexOf("Dictionary", StringComparison.Ordinal) >= 0
+                    keys.UnionWith(typeName.IndexOf("Dictionary", StringComparison.Ordinal) >= 0 ||
+                                   typeName == "JObject" || typeName.EndsWith(".JObject", StringComparison.Ordinal)
                         ? DictionaryInitializerKeys(j)
                         : AnonymousObjectKeys(j));
                 }
@@ -1126,11 +1174,16 @@ namespace UnitySkills.Tests.Core
                     }
                 }
 
-                // var x = <initializer expression>;
+                // Only follow actual local declarations, then include later assignments to
+                // them. Without this check, object members and named arguments look like
+                // assignments and make the recursive source scan prohibitively expensive.
                 var declaration = new Regex(
                     @"(?<![.\w])(?:var|[A-Za-z_][A-Za-z0-9_.]*(?:\s*<[^<>;{}]*>)?(?:\s*\[\s*\])?)\s+"
                     + escaped + @"\s*=(?!=)");
-                foreach (Match match in declaration.Matches(body))
+                if (!declaration.IsMatch(body))
+                    return keys;
+                var assignment = new Regex(@"(?<![.\w])" + escaped + @"\s*=(?!=)");
+                foreach (Match match in assignment.Matches(body))
                 {
                     var start = lo + match.Index + match.Length;
                     var end = StatementEnd(start, hi);
@@ -1155,7 +1208,7 @@ namespace UnitySkills.Tests.Core
                 return keys;
             }
 
-            /// <summary>Resolves a callee scoped to a class: `Type.M` only recognizes Type's M; a bare `M` only recognizes an M in the same class in the same file.</summary>
+            /// <summary>Resolves a bare call in its own class, including sibling <c>Type.Area.cs</c> files.</summary>
             private List<SourceMethod> ResolveCall(string callee, string callerOwner)
             {
                 if (Index == null)
@@ -1176,10 +1229,22 @@ namespace UnitySkills.Tests.Core
                     return candidates.Where(x => string.Equals(x.Owner, owner, StringComparison.Ordinal)).ToList();
                 }
 
-                return candidates
+                var local = candidates
                     .Where(x => string.Equals(x.File.Path, Path, StringComparison.Ordinal))
                     .Where(x => callerOwner == null || string.Equals(x.Owner, callerOwner, StringComparison.Ordinal))
                     .ToList();
+                if (local.Count != 0 || callerOwner == null || !IsClassSource(Path, callerOwner))
+                    return local;
+
+                var directory = System.IO.Path.GetDirectoryName(Path);
+                return candidates.Where(x => x.Owner == callerOwner && IsClassSource(x.File.Path, callerOwner) &&
+                    string.Equals(System.IO.Path.GetDirectoryName(x.File.Path), directory, StringComparison.Ordinal)).ToList();
+            }
+
+            private static bool IsClassSource(string path, string owner)
+            {
+                var name = System.IO.Path.GetFileNameWithoutExtension(path);
+                return name == owner || name.StartsWith(owner + ".", StringComparison.Ordinal);
             }
 
             // ---- General scanning utilities ----------------------------------------------

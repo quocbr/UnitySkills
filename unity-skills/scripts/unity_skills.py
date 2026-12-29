@@ -13,18 +13,22 @@ if sys.platform == 'win32':
     if hasattr(sys.stderr, 'buffer'):
         sys.stderr = codecs.getwriter('utf-8')(sys.stderr.buffer, 'replace')
 
-import requests
+import gzip
+import http.client
+import socket
 import time
 import json
 import os
 import re
 import subprocess
+import tempfile
 import threading
+from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlencode
+from typing import Any, Dict, List, Optional, Tuple, Union
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
-__version__ = "3.0.0"
+__version__ = "3.5.2"
 
 UNITY_URL = "http://localhost:8090"
 DEFAULT_PORT = 8090
@@ -35,6 +39,8 @@ PORT_RANGE_END = 8100
 DEFAULT_CALL_TIMEOUT = 900
 HEALTH_TIMEOUT = 2
 SCAN_TIMEOUT = 1
+# Up to 300 s to enter Play Mode, 600 s to run, and time for cleanup and reload.
+DEFAULT_SCENARIO_JOB_TIMEOUT = DEFAULT_CALL_TIMEOUT + 120.0
 
 # Registry entries whose last_active heartbeat is older than this are treated as
 # dead. Matches the server's own stale-reaping threshold (RegistryService, 120s;
@@ -55,6 +61,29 @@ INSTANCE_WAIT_POLL_SECONDS = 1.5
 # requestTimeoutMinutes (in seconds) from the most recent /health payload of any
 # client in this process: the cap for waiting on a reloading instance.
 _last_known_request_timeout = None
+
+_SKILL_SELECTOR = re.compile(r"([a-zA-Z0-9_]+)(?::([a-zA-Z0-9_]+))?")
+
+
+def _expand_action_selector(
+    selector: str, args: Dict[str, Any], *, require_action: bool = False,
+) -> Tuple[str, Dict[str, Any]]:
+    if isinstance(selector, str) and not require_action and ":" not in selector:
+        return selector, args
+
+    match = _SKILL_SELECTOR.fullmatch(selector.strip()) if isinstance(selector, str) else None
+    if match is None or match.group(2) is None:
+        raise ValueError("Use a RESOURCE:ACTION selector, such as component:get.")
+    resource, action = match.group(1).lower(), match.group(2).lower()
+
+    expanded = {"action": action}
+    for key, value in args.items():
+        if key.lower() == "action":
+            if not isinstance(value, str) or value.strip().lower() != action:
+                raise ValueError(f"The action argument must match '{action}' in '{resource}:{action}'.")
+        else:
+            expanded[key] = value
+    return resource, expanded
 
 
 def _normalize_project_path(path: str) -> Optional[str]:
@@ -278,12 +307,269 @@ def _structured_retry_after(data: Dict[str, Any], status_code: Optional[int] = N
     return min(float(retry_after), _MAX_STRUCTURED_RETRY_SECONDS)
 
 
+class HttpTransportError(OSError):
+    """Base transport error raised by the stdlib HTTP client."""
+
+
+class HttpTimeoutError(HttpTransportError):
+    """Raised when sending or waiting for an HTTP response times out."""
+
+
+class HttpConnectionError(HttpTransportError):
+    """Raised when a connection cannot be established or drops mid-exchange."""
+    def __init__(self, message: str, *, after_send: bool = False):
+        super().__init__(message)
+        self.after_send = after_send
+
+
+class _CaseInsensitiveHeaders(dict):
+    """Minimal case-insensitive HTTP header mapping matching response.headers usage."""
+    def __init__(self, items=None):
+        super().__init__()
+        self._lower: Dict[str, str] = {}
+        if items:
+            if isinstance(items, dict):
+                items = items.items()
+            for key, value in items:
+                self[key] = value
+
+    def __setitem__(self, key: str, value: str) -> None:
+        lower = key.lower()
+        existing = self._lower.get(lower)
+        if existing is not None and existing != key:
+            super().__delitem__(existing)
+        self._lower[lower] = key
+        super().__setitem__(key, value)
+
+    def __getitem__(self, key: str) -> str:
+        actual = self._lower.get(key.lower())
+        if actual is None:
+            raise KeyError(key)
+        return super().__getitem__(actual)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and key.lower() in self._lower
+
+    def get(self, key: str, default: Any = None) -> Any:
+        actual = self._lower.get(key.lower())
+        if actual is None:
+            return default
+        return super().__getitem__(actual)
+
+
+class _HttpResponse:
+    """Lightweight HTTP response returned by _HttpSession."""
+    def __init__(self, status_code: int = 200, headers=None, content: bytes = b"", encoding: str = "utf-8"):
+        self.status_code = int(status_code)
+        self.headers = _CaseInsensitiveHeaders(headers)
+        self._content = content if isinstance(content, (bytes, bytearray)) else bytes(content or b"")
+        self.encoding = encoding
+
+    @property
+    def content(self) -> bytes:
+        return self._content
+
+    @content.setter
+    def content(self, value: bytes) -> None:
+        self._content = value if isinstance(value, (bytes, bytearray)) else bytes(value or b"")
+
+    @property
+    def ok(self) -> bool:
+        return 200 <= self.status_code < 400
+
+    @property
+    def text(self) -> str:
+        return self._content.decode(self.encoding or "utf-8", errors="replace")
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+
+class _HttpSession:
+    """Thread-safe, stdlib-only HTTP session with keep-alive reuse and safe drop classification."""
+    _REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+    _MAX_REDIRECTS = 5
+
+    def __init__(self):
+        self.headers: Dict[str, str] = {}
+        self._lock = threading.Lock()
+        self._conn_key: Optional[Tuple[str, str, int]] = None
+        self._conn: Optional[http.client.HTTPConnection] = None
+
+    def __enter__(self) -> "_HttpSession":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
+        conn = self._conn
+        self._conn = None
+        self._conn_key = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _open_connection(self, scheme: str, host: str, port: int, timeout: Optional[float]) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _send_once(self, method: str, url: str, body: Optional[bytes],
+                   req_headers: Dict[str, str], timeout: Optional[float]) -> _HttpResponse:
+        parts = urlsplit(url)
+        scheme = (parts.scheme or "http").lower()
+        host = parts.hostname or "localhost"
+        port = parts.port or (443 if scheme == "https" else 80)
+        target = parts.path or "/"
+        if parts.query:
+            target = f"{target}?{parts.query}"
+
+        key = (scheme, host, port)
+        effective_timeout = float(timeout) if timeout is not None else float(DEFAULT_CALL_TIMEOUT)
+
+        with self._lock:
+            for reuse_attempt in range(2):
+                reused = False
+                if self._conn is not None and self._conn_key == key and self._conn.sock is not None:
+                    conn = self._conn
+                    reused = True
+                    try:
+                        conn.timeout = effective_timeout
+                        conn.sock.settimeout(effective_timeout)
+                    except OSError:
+                        self._close_locked()
+                        conn = self._open_connection(scheme, host, port, effective_timeout)
+                        reused = False
+                else:
+                    self._close_locked()
+                    conn = self._open_connection(scheme, host, port, effective_timeout)
+
+                if not reused:
+                    try:
+                        conn.connect()
+                    except (socket.timeout, TimeoutError) as exc:
+                        self._close_locked()
+                        # No request bytes were sent before TCP handshake completed (e.g. Windows
+                        # ~2s loopback SYN retransmission on a closed port with short timeout).
+                        raise HttpConnectionError(
+                            f"Failed to establish a new connection (connect timed out): {exc}",
+                            after_send=False,
+                        ) from exc
+                    except OSError as exc:
+                        self._close_locked()
+                        raise HttpConnectionError(
+                            f"Failed to establish a new connection: {exc}", after_send=False
+                        ) from exc
+                    self._conn = conn
+                    self._conn_key = key
+
+                try:
+                    conn.request(method.upper(), target, body=body, headers=req_headers)
+                except (socket.timeout, TimeoutError) as exc:
+                    self._close_locked()
+                    raise HttpTimeoutError(f"Request timed out while sending: {exc}") from exc
+                except (http.client.RemoteDisconnected, http.client.CannotSendRequest,
+                        BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as exc:
+                    self._close_locked()
+                    if reused and reuse_attempt == 0:
+                        # Stale idle keep-alive socket closed before request dispatch: reconnect once.
+                        continue
+                    raise HttpConnectionError(f"Connection aborted while sending: {exc}", after_send=True) from exc
+
+                try:
+                    raw_resp = conn.getresponse()
+                    raw_body = raw_resp.read()
+                    status_code = raw_resp.status
+                    resp_headers = _CaseInsensitiveHeaders(raw_resp.getheaders())
+                    will_close = getattr(raw_resp, "will_close", False)
+                except (socket.timeout, TimeoutError) as exc:
+                    self._close_locked()
+                    raise HttpTimeoutError(f"Read timed out: {exc}") from exc
+                except (http.client.RemoteDisconnected, http.client.BadStatusLine,
+                        http.client.IncompleteRead, http.client.HTTPException,
+                        BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as exc:
+                    self._close_locked()
+                    if reused and reuse_attempt == 0 and method.upper() in ("GET", "HEAD", "OPTIONS"):
+                        # Idempotent read hit a keep-alive EOF right after dispatch; reconnect once.
+                        continue
+                    raise HttpConnectionError(f"Connection aborted: {exc}", after_send=True) from exc
+
+                if will_close or resp_headers.get("Connection", "").lower() == "close":
+                    self._close_locked()
+
+                if resp_headers.get("Content-Encoding", "").strip().lower() == "gzip" and raw_body:
+                    try:
+                        raw_body = gzip.decompress(raw_body)
+                    except OSError:
+                        pass
+
+                return _HttpResponse(status_code=status_code, headers=resp_headers, content=raw_body, encoding="utf-8")
+
+        raise HttpConnectionError("Failed to establish a new connection", after_send=False)
+
+    def request(self, method: str, url: str, *, data: Union[bytes, str, None] = None,
+                headers: Optional[Dict[str, str]] = None, timeout: Optional[float] = None,
+                allow_redirects: bool = True) -> _HttpResponse:
+        body: Optional[bytes]
+        if data is None:
+            body = None
+        elif isinstance(data, (bytes, bytearray)):
+            body = bytes(data)
+        elif isinstance(data, str):
+            body = data.encode("utf-8")
+        else:
+            body = str(data).encode("utf-8")
+
+        current_method = method.upper()
+        current_url = url
+        current_body = body
+
+        for _ in range(self._MAX_REDIRECTS + 1):
+            merged = dict(self.headers)
+            if headers:
+                merged.update(headers)
+            merged.setdefault("Connection", "keep-alive")
+            resp = self._send_once(current_method, current_url, current_body, merged, timeout)
+            if not allow_redirects or resp.status_code not in self._REDIRECT_STATUSES:
+                return resp
+            location = resp.headers.get("Location")
+            if not location:
+                return resp
+            current_url = urljoin(current_url, location)
+            if resp.status_code == 303 or (resp.status_code in (301, 302) and current_method == "POST"):
+                current_method = "GET"
+                current_body = None
+        return resp
+
+    def get(self, url: str, *, headers: Optional[Dict[str, str]] = None,
+            timeout: Optional[float] = None, allow_redirects: bool = True) -> _HttpResponse:
+        return self.request("GET", url, headers=headers, timeout=timeout, allow_redirects=allow_redirects)
+
+    def post(self, url: str, *, data: Union[bytes, str, None] = None,
+             headers: Optional[Dict[str, str]] = None, timeout: Optional[float] = None,
+             allow_redirects: bool = True) -> _HttpResponse:
+        return self.request("POST", url, data=data, headers=headers, timeout=timeout, allow_redirects=allow_redirects)
+
+
+def _http_get(url: str, *, headers: Optional[Dict[str, str]] = None,
+              timeout: Optional[float] = None, allow_redirects: bool = True) -> _HttpResponse:
+    """One-shot stdlib GET that closes its socket before returning."""
+    with _HttpSession() as session:
+        return session.get(url, headers=headers, timeout=timeout, allow_redirects=allow_redirects)
+
+
 def _connection_dropped_after_send(exc: Exception) -> bool:
-    """True when a requests ConnectionError says the connection closed after the request went
-    out (RemoteDisconnected, a reset while waiting for the answer): the server may have run it.
-    urllib3 raises those as ProtocolError('Connection aborted.', ...); a refused or failed
-    connect, where nothing was sent, is a NewConnectionError instead."""
-    return 'Connection aborted' in str(exc)
+    """True when a connection error says the socket closed after the request went out
+    (RemoteDisconnected, a reset while waiting for the answer): the server may have run it.
+    A refused or failed connect, where nothing was sent, leaves after_send=False."""
+    return bool(getattr(exc, 'after_send', False)) or 'Connection aborted' in str(exc)
 
 
 def _retry_after_header(response) -> Optional[float]:
@@ -323,15 +609,16 @@ def _transient_read_wait(response) -> Optional[float]:
 
 
 def _get_with_retries(client: "UnitySkills", path: str, headers: Optional[Dict[str, str]] = None,
-                      retries: int = 3) -> requests.Response:
+                      retries: int = 3) -> _HttpResponse:
     """GET for the read-only helpers below. A read is always safe to repeat, so a refused or dropped
     connection and a transient answer (see _transient_read_wait) are retried up to `retries` times,
     waiting the server's Retry-After / retryAfterSeconds. The last response is returned as is."""
     attempt = 0
+    options = {'allow_redirects': False} if getattr(client, '_fixed_endpoint', False) else {}
     while True:
         try:
-            response = client._session.get(f"{client.url}{path}", headers=headers, timeout=client.timeout)
-        except requests.exceptions.ConnectionError:
+            response = client._session.get(f"{client.url}{path}", headers=headers, timeout=client.timeout, **options)
+        except HttpConnectionError:
             if attempt >= retries:
                 raise
             time.sleep(_DEFAULT_STRUCTURED_RETRY_SECONDS * (attempt + 1))
@@ -358,11 +645,54 @@ def _dry_run_required_token(data: Any) -> Optional[str]:
     return None
 
 
+def _scenario_post_data(outcome: Dict[str, Any]) -> Any:
+    """Keep the original response or the available transport evidence."""
+    if outcome['ok']:
+        return outcome['data']
+    if 'transport_error' in outcome:
+        return outcome['transport_error']
+    if 'invalid_json' in outcome:
+        return {'error': 'Unity returned an invalid JSON response.', 'responseText': outcome['invalid_json']}
+    return {'error': outcome.get('exception', 'Unity did not answer the request.')}
+
+
+def _write_result_file(path: Path, result: Any) -> None:
+    """Publish the full JSON result after the temporary file has been written."""
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as output:
+            temporary_path = output.name
+            json.dump(result, output, ensure_ascii=False, indent=2)
+            output.write('\n')
+        os.replace(temporary_path, path)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
+
+
+def _save_scenario_report(report: Dict[str, Any], result_file: Union[str, Path, None]) -> Dict[str, Any]:
+    if result_file is None:
+        return report
+    try:
+        path = Path(result_file)
+        report['resultFile'] = str(path)
+        _write_result_file(path, report)
+    except (OSError, TypeError, ValueError) as exc:
+        report.pop('resultFile', None)
+        report['resultFileError'] = str(exc)
+    return report
+
+
 class UnitySkills:
     """
     Client for interacting with a specific Unity Editor instance.
     """
-    def __init__(self, port: int = None, target: str = None, url: str = None, version: str = None, agent_id: str = None, timeout: int = None):
+    def __init__(self, port: int = None, target: str = None, url: str = None, version: str = None,
+                 agent_id: str = None, timeout: int = None, *, expect_instance: Optional[str] = None):
         """
         Initialize client.
         Args:
@@ -372,7 +702,9 @@ class UnitySkills:
             version: Connect to instance by Unity version (e.g. "6", "2022", "2022.3") - auto-discovers port.
             agent_id: Custom agent identifier (e.g. "MyScript", "ClaudeCode")
             timeout: Request timeout in seconds (default: 900)
-        Priority: url > port > target > version > auto-discovery
+            expect_instance: Exact instance ID. With a URL or port, pin both the ID and endpoint.
+                Otherwise find the ID in the local registry.
+        Priority: url > port > expect_instance > target > version > auto-discovery
 
         When the instance comes from the registry by `target` or by the current directory
         (auto-discovery), the client is pinned to it: every request carries
@@ -380,11 +712,15 @@ class UnitySkills:
         (INSTANCE_MISMATCH) instead of executed, and while that instance reloads the
         client waits for it on its own port rather than switching projects.
         """
-        self.url = url
+        if expect_instance is not None and (not isinstance(expect_instance, str) or not expect_instance.strip()):
+            raise ValueError("expect_instance must be a nonempty instance ID.")
+        if expect_instance is not None:
+            expect_instance = expect_instance.strip()
+        self.url = url.rstrip('/') if url else None
         self.agent_id = agent_id or _get_agent_id()
         self.timeout = timeout or DEFAULT_CALL_TIMEOUT
         # Reuse a Session so TCP connections stay warm across requests.
-        self._session = requests.Session()
+        self._session = _HttpSession()
         self._session.headers.update({
             'X-Agent-Id': self.agent_id,
             'User-Agent': f'unity-skills-python/{__version__}',
@@ -397,13 +733,18 @@ class UnitySkills:
         # (category/operation enums, reserved parameter names, wire-v2 field defaults),
         # so it is fetched at most once per client and reused for the rest of the session.
         self._meta_cache = None
-        # instanceId of the registry entry this client is pinned to (see _pin_instance);
-        # None when the instance was given by url/port/version or found by a port scan.
+        # The pinned instance ID from the caller, discovery, or the first server response.
         self._expected_instance_id = None
+        self._fixed_endpoint = expect_instance is not None and bool(url or port)
 
         if not self.url:
             if port:
                 self.url = f"http://localhost:{port}"
+            elif expect_instance is not None:
+                entry = _find_registry_entry(expect_instance)
+                if entry is None:
+                    raise ValueError(f"Unity instance '{expect_instance}' is absent from the registry. Supply its port or URL.")
+                self.url = f"http://localhost:{entry['port']}"
             elif target:
                 found_port = self._find_port_by_target(target)
                 if found_port:
@@ -422,19 +763,22 @@ class UnitySkills:
                 found_port = self._find_first_available()
                 self.url = f"http://localhost:{found_port}"
 
+        if expect_instance is not None:
+            self._pin_instance({'id': expect_instance})
         if not timeout:
             self._sync_timeout_from_server()
 
     def _fetch_health(self, base_url: str, timeout: float = HEALTH_TIMEOUT) -> Optional[Dict[str, Any]]:
         """GET {base_url}/health and return the parsed JSON dict, or None if unreachable."""
+        options = {'allow_redirects': False} if getattr(self, '_fixed_endpoint', False) else {}
         try:
-            resp = self._session.get(f"{base_url}/health", timeout=timeout)
+            resp = self._session.get(f"{base_url}/health", timeout=timeout, **options)
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, dict):
                     _remember_request_timeout(data)
                     return data
-        except (requests.exceptions.RequestException, ValueError):
+        except (HttpTransportError, ValueError):
             pass
         return None
 
@@ -445,6 +789,21 @@ class UnitySkills:
         if self._health_info and self._health_info.get('instanceId') and not self._expected_instance_id:
             self._pin_instance({'id': self._health_info['instanceId']})
         return self._health_info
+
+    def get_server_status(self, *, refresh: bool = False) -> Dict[str, Any]:
+        """Return the health snapshot from discovery. Pass refresh=True to recheck this Editor."""
+        if refresh:
+            self._health_info = None
+        health = self._get_health_info()
+        if not health:
+            return {'status': 'unavailable', 'error': 'Could not read /health from the target Editor.'}
+        instance = health.get('instanceId')
+        if self._expected_instance_id and (
+                not isinstance(instance, str) or instance.casefold() != self._expected_instance_id.casefold()):
+            return {'status': 'error', 'errorCode': 'INSTANCE_MISMATCH',
+                    'error': 'The health snapshot does not identify the expected Editor.',
+                    'expectedInstanceId': self._expected_instance_id, 'respondingInstanceId': instance}
+        return deepcopy(health)
 
     def _sync_timeout_from_server(self):
         """Apply requestTimeoutMinutes from /health as self.timeout.
@@ -506,6 +865,12 @@ class UnitySkills:
             self._expected_instance_id = instance_id
             self._session.headers['X-Expect-Instance'] = instance_id
 
+    def _post(self, url: str, **kwargs) -> _HttpResponse:
+        """POST through the session, naming the Editor first: Workbench answers 400 to a POST without an expected instance."""
+        if not self._expected_instance_id:
+            self._get_health_info()
+        return self._session.post(url, **kwargs)
+
     def _instance_wait_cap(self) -> float:
         """requestTimeoutMinutes from the latest /health seen in this process, else DEFAULT_INSTANCE_WAIT_SECONDS."""
         return _last_known_request_timeout or DEFAULT_INSTANCE_WAIT_SECONDS
@@ -547,7 +912,7 @@ class UnitySkills:
         client is pinned, wait for its own instance, on the same port or the one it moved
         to, instead of failing; it never switches to a different Editor. True when the
         pinned instance answers again (self.url then points at it)."""
-        if not self._expected_instance_id:
+        if not self._expected_instance_id or getattr(self, '_fixed_endpoint', False):
             return False
         entry = _find_registry_entry(self._expected_instance_id)
         if entry is None:
@@ -661,44 +1026,50 @@ class UnitySkills:
 
             for port in ports_without_version:
                 try:
-                    resp = requests.get(f"http://localhost:{port}/health", timeout=HEALTH_TIMEOUT)
+                    resp = _http_get(f"http://localhost:{port}/health", timeout=HEALTH_TIMEOUT)
                     if resp.status_code == 200:
                         health_data = resp.json()
                         health_version = health_data.get('unityVersion')
                         if health_version and _version_matches(health_version, version):
                             return port
-                except (requests.exceptions.RequestException, ValueError):
+                except (HttpTransportError, ValueError):
                     continue
 
         # Stage 3: Scan port range (fallback when registry is empty/missing)
         if not registry_data:
             for port in range(PORT_RANGE_START, PORT_RANGE_END + 1):
                 try:
-                    resp = requests.get(f"http://localhost:{port}/health", timeout=SCAN_TIMEOUT)
+                    resp = _http_get(f"http://localhost:{port}/health", timeout=SCAN_TIMEOUT)
                     if resp.status_code == 200:
                         health_data = resp.json()
                         health_version = health_data.get('unityVersion')
                         if health_version and _version_matches(health_version, version):
                             return port
-                except (requests.exceptions.RequestException, ValueError):
+                except (HttpTransportError, ValueError):
                     continue
 
         return None
 
-    def _post_skill(self, skill_name: str, payload: Dict[str, Any], mode: str = None, timeout: Optional[int] = None,
-                    dry_run_token: Optional[str] = None):
+    def _post_skill(self, skill_name: str, payload: Union[Dict[str, Any], bytes], mode: str = None,
+                    timeout: Optional[int] = None, dry_run_token: Optional[str] = None, wire: Optional[str] = None):
         params = {}
         if mode:
             params['mode'] = mode
         if dry_run_token:
             params['dryRunToken'] = dry_run_token
+        if wire:
+            params['wire'] = wire
         qs = f"?{urlencode(params)}" if params else ""
-        json_data = json.dumps(payload, ensure_ascii=False)
-        response = self._session.post(
+        prepared = isinstance(payload, bytes)
+        body = payload if prepared else json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        # Keep a scenario submission and its preview on the pinned endpoint.
+        options = {'allow_redirects': False} if prepared or getattr(self, '_fixed_endpoint', False) else {}
+        response = self._post(
             f"{self.url}/skill/{skill_name}{qs}",
-            data=json_data.encode('utf-8'),
+            data=body,
             headers={'Content-Type': 'application/json; charset=utf-8'},
-            timeout=timeout or self.timeout
+            timeout=timeout or self.timeout,
+            **options
         )
         response.encoding = 'utf-8'
         origin = response.headers.get('X-Unity-Instance')
@@ -737,9 +1108,10 @@ class UnitySkills:
             'hint': 'Check if server is running: open Window > UnitySkills and toggle the server switch'
         }
 
-    def _post_skill_with_retries(self, skill_name: str, payload: Dict[str, Any], mode: str = None,
+    def _post_skill_with_retries(self, skill_name: str, payload: Union[Dict[str, Any], bytes], mode: str = None,
                                   timeout: Optional[int] = None, _retries: int = 3,
-                                  _retry_delay: float = 2.0, dry_run_token: Optional[str] = None) -> Dict[str, Any]:
+                                  _retry_delay: float = 2.0, dry_run_token: Optional[str] = None,
+                                  wire: Optional[str] = None, _reconnect: bool = True) -> Dict[str, Any]:
         """Shared retry loop for POST /skill/{name}, used by call(), dry_run_skill() and plan_skill().
 
         DryRun/plan previews retry transport failures within `_retries`. Writes never replay after an unknown outcome (a timeout, a connection dropped after sending, a 504, or an answer without a JSON body other than 503/429). Structured rejections may retry because nothing executed. Failure categories:
@@ -759,33 +1131,40 @@ class UnitySkills:
         is waited for, e.g. through a long domain reload), or the server answers
         INSTANCE_MISMATCH (the pinned instance is looked up again, e.g. after its port
         moved). Neither ever redirects the request to a different Editor.
+        Pass _reconnect=False and _retries=0 for a single POST attempt.
 
         Returns one of:
-          {'ok': True, 'response': <requests.Response>, 'data': <parsed JSON dict>}
+          {'ok': True, 'response': <_HttpResponse>, 'data': <parsed JSON dict>}
           {'ok': False, 'transport_error': <dict from _timeout_error_result/_dropped_connection_result/_connection_error_result>}
           {'ok': False, 'invalid_json': <response.text>, 'outcome_unknown': <bool>}
           {'ok': False, 'exception': <str(exc)>}   # any other exception, not retried
         A 504 answer to a write comes back as {'ok': True, ..., 'outcome_unknown': True}, never resent.
         """
+        if isinstance(payload, dict):
+            try:
+                skill_name, payload = _expand_action_selector(skill_name, payload)
+            except ValueError as exc:
+                return {'ok': False, 'exception': str(exc)}
         preview = mode in ('dryRun', 'plan')
         attempt = 0
         reconnect_used = False
+        options = {'wire': wire} if wire else {}
         while True:
             try:
                 response = self._post_skill(skill_name, payload, mode=mode, timeout=timeout,
-                                            dry_run_token=dry_run_token)
-            except requests.exceptions.Timeout:
+                                            dry_run_token=dry_run_token, **options)
+            except HttpTimeoutError:
                 if preview and attempt < _retries:
                     time.sleep(_retry_delay * (attempt + 1))
                     attempt += 1
                     continue
                 return {'ok': False, 'transport_error': self._timeout_error_result(timeout)}
-            except requests.exceptions.ConnectionError as exc:
+            except HttpConnectionError as exc:
                 if preview and attempt < _retries:
                     time.sleep(_retry_delay * (attempt + 1))
                     attempt += 1
                     continue
-                if preview and not reconnect_used and self._await_own_instance():
+                if preview and _reconnect and not reconnect_used and self._await_own_instance():
                     reconnect_used = True
                     continue
                 if not preview and _connection_dropped_after_send(exc):
@@ -806,7 +1185,7 @@ class UnitySkills:
                         'outcome_unknown': not preview and response.status_code not in _RETRYABLE_HTTP_STATUS}
 
             if isinstance(data, dict) and data.get('status') == 'error':
-                if (data.get('errorCode') == 'INSTANCE_MISMATCH' and not reconnect_used
+                if (data.get('errorCode') == 'INSTANCE_MISMATCH' and _reconnect and not reconnect_used
                         and self._await_own_instance()):
                     reconnect_used = True
                     continue
@@ -838,15 +1217,18 @@ class UnitySkills:
     def call(self, skill_name: str, verbose: bool = False, wait_for_job: bool = False,
              job_timeout: float = 60.0, _retries: int = 3, _retry_delay: float = 2.0,
              timeout: Optional[int] = None, *, dry_run_token: Optional[str] = None,
-             retry_dry_run_required: bool = False, **kwargs) -> Dict[str, Any]:
+             retry_dry_run_required: bool = False, _raw_response: bool = False,
+             job_summary: Union[bool, str] = False, **kwargs) -> Dict[str, Any]:
         """
         Call a skill on this instance with automatic retry on connection errors and on the
         server's structured "wait and retry" responses (COMPILING/RATE_LIMIT/QUEUE_FULL/
         SERVER_STOPPED -- see SkillErrorResponse.Build in SkillsHttpServer.cs).
 
         Args:
-            skill_name: Name of the skill to call
+            skill_name: Skill name or RESOURCE:ACTION selector (e.g. "component:get")
             verbose: Whether to return verbose output
+            job_summary: With wait_for_job=True, use compact job reads. This never changes
+                the submitted skill arguments. Read get_job(job_id) for omitted evidence.
             _retries: Number of retries on connection error or transient server error (default 3)
             _retry_delay: Base delay between transport-error retries in seconds (default 2.0),
                 uses progressive backoff. Retries triggered by a structured server error use
@@ -885,6 +1267,11 @@ class UnitySkills:
             return {'success': False, 'error': outcome.get('exception', 'Unknown error')}
 
         data = outcome['data']
+        if _raw_response:
+            # Keep the original response, including an async job receipt, for CLI evidence.
+            if outcome.get('outcome_unknown'):
+                return {**data, 'requestOutcomeUnknown': True}
+            return data
         if data.get('status') == 'success':
             result = data.get('result', {})
             normalized = {'success': True}
@@ -892,9 +1279,7 @@ class UnitySkills:
                 normalized.update(result)
             else:
                 normalized['result'] = result
-            if wait_for_job and isinstance(normalized, dict) and normalized.get('jobId'):
-                return self.wait_for_job(normalized['jobId'], timeout=job_timeout)
-            return normalized
+            data = normalized
         elif data.get('status') == 'error':
             normalized = {
                 'success': False,
@@ -910,10 +1295,17 @@ class UnitySkills:
             if outcome.get('outcome_unknown'):
                 normalized['requestOutcomeUnknown'] = True
             return normalized
-        else:
-            if wait_for_job and isinstance(data, dict) and data.get('jobId'):
-                return self.wait_for_job(data['jobId'], timeout=job_timeout)
-            return data
+        if wait_for_job and data.get('jobId'):
+            summary_mode = _normalize_job_summary(job_summary)
+            if summary_mode is not None:
+                return self.wait_for_job(data['jobId'], timeout=job_timeout,
+                                         summary=True if summary_mode == '1' else summary_mode)
+            return self.wait_for_job(data['jobId'], timeout=job_timeout)
+        return data
+
+    def signatures(self, *selectors: str, notes: bool = True, full: bool = False) -> Dict[str, Any]:
+        """Read exact signatures for the given selectors on this Editor."""
+        return get_skill_signatures(list(selectors), notes=notes, full=full, client=self)
 
     def dry_run_skill(self, skill_name: str, timeout: Optional[int] = None,
                       _retries: int = 3, _retry_delay: float = 2.0, **kwargs) -> Dict[str, Any]:
@@ -942,10 +1334,140 @@ class UnitySkills:
         return self._mode_result_from_outcome(outcome)
 
     def plan_workflow(self, skills: List[Dict[str, Any]]) -> Dict[str, Any]:
-        return self.call('workflow_plan', skillsJson=json.dumps(skills, ensure_ascii=False))
+        return self.call('workflow', action='plan', skillsJson=json.dumps(skills, ensure_ascii=False))
+
+    def verify_scenario(self, scenario: Dict[str, Any], *, job_timeout: float = DEFAULT_SCENARIO_JOB_TIMEOUT,
+                        result_file: Union[str, Path, None] = None) -> Dict[str, Any]:
+        """Preview a play_scenario run, submit it once, and collect its assertion and log evidence.
+
+        Pass a JSON object with a steps array and optional executionMode, timeoutSeconds or filmstripPath.
+        job_timeout bounds total GET polling time in seconds. result_file saves the complete report.
+        """
+        report = self._verify_scenario(scenario, job_timeout)
+        return _save_scenario_report(report, result_file)
+
+    def _verify_scenario(self, scenario: Dict[str, Any], job_timeout: float) -> Dict[str, Any]:
+        report = {'status': 'unverified', 'passed': False, 'assertions': [], 'logCoverage': None}
+        if not isinstance(scenario, dict) or not isinstance(scenario.get('steps'), list):
+            return dict(report, status='error', phase='input', error='A scenario must contain a steps array.')
+        if 'action' in scenario and scenario['action'] != 'run':
+            return dict(report, status='error', phase='input', error="Scenario action must be 'run' when provided.")
+        if type(job_timeout) not in (int, float) or not 0 < job_timeout <= sys.float_info.max:
+            return dict(report, status='error', phase='input', error='job_timeout must be a finite positive number.')
+        payload_scenario = {k: v for k, v in scenario.items() if k not in _SCENARIO_METADATA_KEYS}
+        if isinstance(scenario.get('name'), str) and scenario['name'].strip():
+            report['name'] = scenario['name'].strip()
+        if isinstance(scenario.get('tags'), list):
+            report['tags'] = [str(t) for t in scenario['tags'] if isinstance(t, str) and t.strip()]
+        try:
+            body = json.dumps(dict(payload_scenario, action='run'), ensure_ascii=False, allow_nan=False,
+                              separators=(',', ':')).encode('utf-8')
+        except (TypeError, ValueError, RecursionError) as exc:
+            return dict(report, status='error', phase='input', error=f'Cannot encode scenario JSON: {exc}')
+
+        report['assertions'] = [
+            {'index': index, 'kind': step['kind'], 'expected': step.get('expected'), 'actual': None,
+             'tolerance': step.get('tolerance', 0), 'passed': None}
+            for index, step in enumerate(scenario['steps'])
+            if isinstance(step, dict) and step.get('kind') in ('assert', 'wait_condition')
+        ]
+
+        preview = self._post_skill_with_retries('play_scenario', body, mode='dryRun', wire='v2')
+        report['dryRun'] = _scenario_post_data(preview)
+        instance_id = self._expected_instance_id
+        if instance_id:
+            report['instanceId'] = instance_id
+        data = report['dryRun'] if isinstance(report['dryRun'], dict) else {}
+        if not preview['ok']:
+            return dict(report, phase='dryRun', error=data['error'])
+        if (not 200 <= preview['response'].status_code < 300 or
+                data.get('status') != 'dryRun' or data.get('valid') is not True):
+            report.update(status='rejected', phase='dryRun', error=data.get('error') or 'Scenario dry run was rejected.')
+            if data.get('errorCode'):
+                report['errorCode'] = data['errorCode']
+            return report
+        authorization = data.get('authorization')
+        if isinstance(authorization, dict) and authorization.get('allowed') is False:
+            return dict(report, status='rejected', phase='dryRun', errorCode=authorization.get('blockedBy'),
+                        error=authorization.get('hint') or 'Scenario is blocked by the Editor policy.')
+
+        origin = preview['response'].headers.get('X-Unity-Instance') or (self._health_info or {}).get('instanceId')
+        if not instance_id or not isinstance(origin, str) or origin.lower() != instance_id.lower():
+            return dict(report, phase='dryRun', errorCode='INSTANCE_MISMATCH', respondingInstanceId=origin,
+                        error='Could not match the scenario preview to the expected Editor.')
+
+        execution = self._post_skill_with_retries('play_scenario', body, _retries=0, _reconnect=False,
+                                                 dry_run_token=data.get('dryRunToken'))
+        report['execution'] = _scenario_post_data(execution)
+        data = report['execution'] if isinstance(report['execution'], dict) else {}
+        if execution.get('outcome_unknown') or data.get('requestOutcomeUnknown'):
+            return dict(report, phase='execution', requestOutcomeUnknown=True,
+                        error=data.get('error') or 'Unity did not confirm scenario acceptance.')
+        if not execution['ok']:
+            return dict(report, phase='execution', error=data['error'])
+        response = execution['response']
+        if response.status_code == 504:
+            return dict(report, phase='execution', requestOutcomeUnknown=True,
+                        error=data.get('error') or 'Unity did not confirm scenario acceptance.')
+        origin = response.headers.get('X-Unity-Instance')
+        if origin and origin.lower() != instance_id.lower() and data.get('errorCode') != 'INSTANCE_MISMATCH':
+            return dict(report, phase='execution', requestOutcomeUnknown=True,
+                        error='The scenario submission response came from another Editor.', respondingInstanceId=origin)
+        accepted = data.get('result') if data.get('status') == 'success' else None
+        job_id = accepted.get('jobId') if isinstance(accepted, dict) and accepted.get('status') == 'accepted' else None
+        if not 200 <= response.status_code < 300 or not isinstance(job_id, str) or not job_id:
+            if data.get('status') == 'error' or response.status_code >= 400:
+                report.update(status='rejected', phase='execution', error=data.get('error') or 'Unity rejected the scenario.')
+                if data.get('errorCode'):
+                    report['errorCode'] = data['errorCode']
+                return report
+            return dict(report, phase='execution', requestOutcomeUnknown=True,
+                        error='The scenario submission did not return an accepted job ID.')
+
+        snapshot = self.poll_job(job_id, timeout=job_timeout)
+        report.update(jobId=job_id, jobStatus=snapshot.get('status'), job=snapshot)
+        if snapshot.get('_pollTimeout'):
+            return dict(report, status='timeout', phase='job', error='Timed out waiting for the accepted scenario job.')
+        if (snapshot.get('_httpStatus', 200) != 200 or snapshot.get('jobId') != job_id or
+                snapshot.get('terminal') is not True):
+            return dict(report, phase='job', error=snapshot.get('error') or 'No terminal snapshot for the accepted scenario job.')
+
+        result = snapshot.get('resultData')
+        result = result if isinstance(result, dict) else {}
+        steps = result.get('steps')
+        records = {row['index']: row for row in steps
+                   if isinstance(row, dict) and type(row.get('index')) is int} if isinstance(steps, list) else {}
+        for assertion in report['assertions']:
+            recorded = records.get(assertion['index'], {})
+            if (recorded.get('kind') == assertion['kind'] and all(key in recorded for key in ('actual', 'expected', 'tolerance')) and
+                    isinstance(recorded.get('passed'), bool)):
+                assertion.update(actual=recorded['actual'], expected=recorded['expected'],
+                                 tolerance=recorded['tolerance'], passed=recorded['passed'])
+
+        failure_steps = [row for row in records.values() if row.get('passed') is False and
+                         row.get('kind') not in ('assert', 'wait_condition')]
+        if failure_steps:
+            report['failedSteps'] = failure_steps
+        if 'lastConditionActual' in result:
+            report['lastConditionActual'] = result['lastConditionActual']
+        if isinstance(result.get('failureEvidence'), dict):
+            report['failureEvidence'] = result['failureEvidence']
+        window = result.get('logWindow')
+        if isinstance(window, dict) and isinstance(window.get('complete'), bool):
+            report['logCoverage'] = window['complete']
+        interrupted = (snapshot.get('currentStage') in ('interrupted', 'timeout') or
+                       any(result.get(flag) is True for flag in ('interrupted', 'cancelled', 'executionUncertain')))
+        if snapshot.get('status') != 'completed' or result.get('passed') is False or interrupted:
+            return dict(report, status='failed', phase='job',
+                        error=result.get('error') or snapshot.get('error') or snapshot.get('resultSummary') or 'Scenario failed.')
+        if result.get('passed') is not True or report['logCoverage'] is not True:
+            return dict(report, phase='job', error='The scenario did not report a pass with complete log coverage.')
+        if not report['assertions'] or any(row['passed'] is not True for row in report['assertions']):
+            return dict(report, phase='job', error='The scenario is missing passing evidence for one or more assertions.')
+        return dict(report, status='passed', passed=True)
 
     def get_job_status(self, job_id: str) -> Dict[str, Any]:
-        return self.call('job_status', jobId=job_id)
+        return self.call('job', action='status', jobId=job_id)
 
     def _read_job(self, path: str, params=None, timeout: float = HEALTH_TIMEOUT) -> Dict[str, Any]:
         """One instance-bound GET. Retry scheduling belongs to poll_job's monotonic budget."""
@@ -959,13 +1481,15 @@ class UnitySkills:
                 return {'status': 'error', 'error': 'Cannot establish the original Editor identity',
                         'transportError': 'connection', 'retryable': True}
         timeout = max(0.01, timeout - (time.monotonic() - read_started))
-        entry = _find_registry_entry(self._expected_instance_id)
+        fixed_endpoint = getattr(self, '_fixed_endpoint', False)
+        entry = None if fixed_endpoint else _find_registry_entry(self._expected_instance_id)
         if entry is not None:
             self.url = f"http://localhost:{entry['port']}"
         query = dict(params or {})
         query['expectInstance'] = self._expected_instance_id
+        options = {'allow_redirects': False} if fixed_endpoint else {}
         try:
-            resp = self._session.get(f"{self.url}{path}?{urlencode(query)}", timeout=max(0.01, timeout))
+            resp = self._session.get(f"{self.url}{path}?{urlencode(query)}", timeout=max(0.01, timeout), **options)
             try:
                 result = resp.json()
             except ValueError as exc:
@@ -976,28 +1500,32 @@ class UnitySkills:
                 return {'status': 'error', 'success': False, 'error': 'Job endpoint returned a non-object JSON response',
                         'transportError': 'invalid_response', '_httpStatus': resp.status_code,
                         'retryable': resp.status_code in (200, 429, 502, 503, 504)}
+            if fixed_endpoint:
+                origin = resp.headers.get('X-Unity-Instance')
+                if origin and origin.lower() != self._expected_instance_id.lower() and result.get('errorCode') != 'INSTANCE_MISMATCH':
+                    return {'status': 'error', 'errorCode': 'INSTANCE_MISMATCH', 'respondingInstanceId': origin,
+                            'error': 'The job response came from another Editor.', 'response': result,
+                            '_httpStatus': resp.status_code}
             result['_httpStatus'] = resp.status_code
             return result
-        except requests.exceptions.Timeout:
+        except HttpTimeoutError:
             return self._timeout_error_result(timeout)
-        except requests.exceptions.ConnectionError:
+        except HttpConnectionError:
             return self._connection_error_result()
-        except requests.exceptions.RequestException as exc:
+        except HttpTransportError as exc:
             return {'status': 'error', 'success': False, 'error': str(exc),
                     'transportError': 'connection', 'retryable': True}
 
     def get_job_logs(self, job_id: str, limit: int = 100) -> Dict[str, Any]:
-        """Read structured logs via the main-thread job snapshot queue, bound to this Editor."""
+        """Read structured logs from the job snapshot bound to this Editor."""
         return self._read_job(f"/jobs/{job_id}/logs", {'limit': int(limit)})
 
-    def wait_for_job(self, job_id: str, timeout: float = 60.0) -> Dict[str, Any]:
+    def wait_for_job(self, job_id: str, timeout: float = 60.0, summary: Union[bool, str] = False) -> Dict[str, Any]:
         """Wait for a job to finish, polling GET /jobs/{id} until terminal or `timeout`.
 
-        Polls the lightweight /jobs/{id} snapshot instead of calling the blocking
-        `job_wait` skill. `job_wait` runs a Thread.Sleep loop on the Unity main thread,
-        which freezes the editor and blocks /health and every other request for the full
-        timeout (up to 60s here). Polling issues only short, non-blocking reads, so the
-        main thread stays free between polls and /health stays responsive.
+        Polls the lightweight /jobs/{id} snapshot so the Unity main thread can advance
+        the job between short reads. `job:wait` may block the main thread for up to two
+        seconds and returns immediately for jobs that require engine ticks to progress.
 
         `timeout` (default 60s) is the total wait budget; poll interval starts at 0.5s
         and backs off to 5s for long-running jobs.
@@ -1007,7 +1535,12 @@ class UnitySkills:
         job reached `completed` (stricter than the old job_wait, which always returned
         success=True for any found job — a failed/cancelled job now reports success=False).
         """
-        snapshot = self.poll_job(job_id, interval=0.5, timeout=timeout)
+        summary_mode = _normalize_job_summary(summary)
+        if summary_mode is not None:
+            snapshot = self.poll_job(job_id, interval=0.5, timeout=timeout,
+                                     summary=True if summary_mode == '1' else summary_mode)
+        else:
+            snapshot = self.poll_job(job_id, interval=0.5, timeout=timeout)
         if not isinstance(snapshot, dict):
             return snapshot or {'success': False, 'error': 'wait_for_job returned no snapshot'}
 
@@ -1028,17 +1561,163 @@ class UnitySkills:
             'progressStage': snapshot.get('progressStage'),
             'lastTransportError': snapshot.get('lastTransportError'),
         }
+        if summary_mode is not None:
+            compact_snapshot = dict(snapshot)
+            compact_snapshot.pop('resultData', None)
+            result['snapshot'] = compact_snapshot
         if snapshot.get('_pollTimeout'):
             result['timedOut'] = True
-        if result.get('reportId'):
-            report = self.call('batch_report_get', reportId=result['reportId'])
+        if result.get('reportId') and summary_mode != '1':
+            report = self.call('batch_job', action='report', reportId=result['reportId'])
             if isinstance(report, dict) and report.get('success'):
                 result['report'] = report
         return result
 
-    def get_job(self, job_id: str, _timeout: float = HEALTH_TIMEOUT) -> Dict[str, Any]:
-        """Read the original Editor's job, following only its registry port migration."""
-        return self._read_job(f"/jobs/{job_id}", timeout=_timeout)
+    def get_job(self, job_id: str, _timeout: float = HEALTH_TIMEOUT, summary: Union[bool, str] = False) -> Dict[str, Any]:
+        """Read the original Editor's job; summary=True or 'scenario' requests a compact terminal result."""
+        summary_mode = _normalize_job_summary(summary)
+        if summary_mode == '1':
+            params = {'summary': 1}
+        elif summary_mode == 'scenario':
+            params = {'summary': 'scenario'}
+        else:
+            params = None
+        snapshot = self._read_job(f"/jobs/{quote(job_id, safe='')}", params=params, timeout=_timeout)
+        return self._compact_job_snapshot(snapshot) if summary_mode == '1' else snapshot
+
+    def _compact_job_snapshot(self, snapshot: Dict[str, Any]) -> Dict[str, Any]:
+        """Bound unprojected job payloads without starving verdicts, errors or job-specific outputs."""
+        if not isinstance(snapshot, dict) or snapshot.get('resultData') is None:
+            return snapshot
+        result_data = snapshot.get('resultData')
+        if isinstance(result_data, dict) and result_data.get('summaryOnly') is True:
+            return snapshot
+
+        limits = {'items': 20, 'depth': 6, 'string': 1200}
+        truncated = {'flag': False}
+
+        def copy_bounded(value, node_limit=48, item_limit=20):
+            budget = {'nodes': node_limit}
+
+            def walk(item, depth=0):
+                budget['nodes'] -= 1
+                if budget['nodes'] < 0 or depth > limits['depth']:
+                    truncated['flag'] = True
+                    return None
+                if isinstance(item, str):
+                    if len(item) > limits['string']:
+                        truncated['flag'] = True
+                        return item[:limits['string']] + '…'
+                    return item
+                if isinstance(item, dict):
+                    output = {}
+                    for index, (k, v) in enumerate(item.items()):
+                        if index >= item_limit or budget['nodes'] <= 0:
+                            truncated['flag'] = True
+                            output['_truncated'] = True
+                            break
+                        output[k] = walk(v, depth + 1)
+                    return output
+                if isinstance(item, (list, tuple)):
+                    output = []
+                    for elem in item[:item_limit]:
+                        if budget['nodes'] <= 0:
+                            break
+                        output.append(walk(elem, depth + 1))
+                    if len(item) > len(output):
+                        truncated['flag'] = True
+                        output.append({'_truncated': True})
+                    return output
+                return item
+
+            return walk(value)
+
+        compact = {'summaryOnly': True}
+        instance_id = self._expected_instance_id
+        detail_url = f"/jobs/{quote(str(snapshot.get('jobId', '')), safe='')}?summary=0"
+        if instance_id:
+            detail_url += f"&expectInstance={quote(instance_id, safe='')}"
+        compact['detailsUrl'] = detail_url
+        if snapshot.get('kind') == 'test_discovery':
+            compact['detailsHint'] = 'Call test:discovery_result with this jobId and a limit to read discovered tests.'
+        if isinstance(result_data, dict):
+            handled = set()
+            scalar_keys = (
+                'passed', 'success', 'compiled', 'domainLoaded', 'healthy', 'cancelled',
+                'executionUncertain', 'interrupted', 'failureCount', 'totalCount', 'count',
+                'returned', 'passedCount', 'failedCount', 'completedCount', 'operation', 'path',
+                'totalTests', 'passedTests', 'failedTests', 'skippedTests', 'inconclusiveTests',
+                'otherTests', 'lastActual', 'errorCount', 'uniqueErrorCount', 'errorsTruncated',
+                'observedSeconds', 'stoppedEarly', 'screenshotPath',
+                'packageId', 'requestedVersion', 'installed', 'installedVersion',
+                'retainedTransitively', 'note',
+                'platform', 'outputPath', 'result', 'totalErrors', 'totalWarnings', 'totalSize',
+                'totalTimeSeconds', 'buildGuid', 'exceptionType',
+                'eventCount', 'drawCalls', 'drawCallCountIsLowerBound', 'renderPasses',
+                'renderPassCountSource', 'subpasses', 'drawEvents', 'detailedDrawEvents',
+                'detailsTruncated', 'doneSteps', 'totalSteps', 'framesCompleted', 'frameCount',
+                'isPaused',
+            )
+            # Priority 1: scalars and verdicts get dedicated budgets and are never starved.
+            for key in scalar_keys:
+                if key in result_data and result_data[key] is not None:
+                    handled.add(key)
+                    compact[key] = copy_bounded(result_data[key], node_limit=12)
+
+            # Priority 2: compilation verdict and top-level failure/invocation evidence before large lists.
+            for key in ('compilation', 'error', 'cleanupError', 'exception', 'lastConditionActual',
+                        'returnValue', 'refOut', 'signature', 'retainedByPackages', 'failureEvidence'):
+                if key in result_data and result_data[key] is not None:
+                    handled.add(key)
+                    compact[key] = copy_bounded(result_data[key], node_limit=48)
+
+            # Priority 3: log coverage, failed steps/assertions, and bounded diagnostic lists.
+            for key in ('logWindow', 'failureLogWindow'):
+                window = result_data.get(key)
+                if isinstance(window, dict):
+                    handled.add(key)
+                    compact[key] = {k: copy_bounded(window[k], node_limit=8) for k in
+                                    ('complete', 'totalMatched', 'hasMore', 'dropped', 'cursor') if k in window}
+                    if key == 'failureLogWindow' and window.get('logs'):
+                        compact[key]['logs'] = copy_bounded(window['logs'], node_limit=48)
+
+            for key in ('steps', 'assertions'):
+                steps = result_data.get(key)
+                if not isinstance(steps, list):
+                    continue
+                handled.add(key)
+                compact['stepEvidenceMode'] = 'failed_only'
+                failures = []
+                step_budget = 120
+                for item in steps:
+                    if isinstance(item, dict) and (item.get('passed') is False or item.get('error') is not None):
+                        if len(failures) >= limits['items'] or step_budget <= 0:
+                            truncated['flag'] = True
+                            break
+                        projected = copy_bounded(item, node_limit=min(24, step_budget))
+                        step_budget -= 6
+                        failures.append(projected)
+                if failures:
+                    compact[key] = failures
+
+            for key in ('failedTestNames', 'failedTestDetails', 'failureItems',
+                        'errors', 'compileErrors', 'diagnostics', 'topDrawCalls',
+                        'batchBreaks', 'filmstrip'):
+                if key in result_data and result_data[key] is not None:
+                    handled.add(key)
+                    compact[key] = copy_bounded(result_data[key], node_limit=48)
+
+            omitted = [k for k, v in result_data.items() if v is not None and k not in handled]
+            if omitted:
+                compact['omittedFields'] = omitted[:10] + (['...'] if len(omitted) > 10 else [])
+                truncated['flag'] = True
+        else:
+            compact['evidenceUnavailable'] = True
+        if truncated['flag']:
+            compact['truncated'] = True
+        result = dict(snapshot)
+        result['resultData'] = compact
+        return result
 
     def list_jobs(self, limit: int = 50) -> Dict[str, Any]:
         return self._read_job('/jobs', {'limit': int(limit)})
@@ -1070,7 +1749,8 @@ class UnitySkills:
                        mode: Optional[str] = None, timeout: Optional[int] = None,
                        _retries: int = 3, _retry_delay: float = 2.0, *,
                        dry_run_token: Optional[str] = None,
-                       retry_dry_run_required: bool = False) -> Dict[str, Any]:
+                       retry_dry_run_required: bool = False,
+                       wire: Optional[str] = None, summary: bool = False) -> Dict[str, Any]:
         """POST /skills/batch -- run (or preview) a sequence of skill steps in one HTTP call.
 
         Only the top-level body keys the server accepts are ever sent (``steps``,
@@ -1095,6 +1775,9 @@ class UnitySkills:
                 batch; it serves execute and transactional alike).
             retry_dry_run_required: Opt-in, as in call(): on ``DRYRUN_REQUIRED`` resend once with
                 the fresh token the rejection carries.
+            wire: Optional explicit wire format (for example ``"v2"``). Omitted by default
+                so the server keeps its v1 batch envelope.
+            summary: When True, requests the compact successful batch response projection.
 
         Shares call()'s retry contract (see _post_skill_with_retries): transport errors
         and the server's structured "wait and retry" responses (COMPILING/RATE_LIMIT/
@@ -1118,6 +1801,10 @@ class UnitySkills:
             params['diff'] = '1'
         if dry_run_token:
             params['dryRunToken'] = dry_run_token
+        if wire:
+            params['wire'] = wire
+        if summary:
+            params['summary'] = '1'
         qs = f"?{urlencode(params)}" if params else ""
 
         body: Dict[str, Any] = {'steps': steps}
@@ -1127,19 +1814,21 @@ class UnitySkills:
         json_data = json.dumps(body, ensure_ascii=False)
         effective_timeout = timeout or self.timeout
         preview = params.get('mode') in ('dryRun', 'plan')
+        options = {'allow_redirects': False} if getattr(self, '_fixed_endpoint', False) else {}
 
         attempt = 0
         reconnect_used = False
         dry_run_retry_used = False
         while True:
             try:
-                response = self._session.post(
+                response = self._post(
                     f"{self.url}/skills/batch{qs}",
                     data=json_data.encode('utf-8'),
                     headers={'Content-Type': 'application/json; charset=utf-8'},
                     timeout=effective_timeout,
+                    **options,
                 )
-            except requests.exceptions.Timeout:
+            except HttpTimeoutError:
                 if preview and attempt < _retries:
                     time.sleep(_retry_delay * (attempt + 1))
                     attempt += 1
@@ -1148,7 +1837,7 @@ class UnitySkills:
                 if not preview:
                     result['requestOutcomeUnknown'] = True
                 return result
-            except requests.exceptions.ConnectionError as exc:
+            except HttpConnectionError as exc:
                 if preview and attempt < _retries:
                     time.sleep(_retry_delay * (attempt + 1))
                     attempt += 1
@@ -1203,13 +1892,13 @@ class UnitySkills:
             return data
 
     def poll_job(self, job_id: str, interval: float = 0.5, timeout: float = 300.0,
-                 on_progress=None, max_interval: float = 5.0) -> Dict[str, Any]:
+                 on_progress=None, max_interval: float = 5.0, summary: Union[bool, str] = False) -> Dict[str, Any]:
         """
         Poll GET /jobs/{id} until the job reaches a terminal state or timeout elapses.
         Uses instance-bound, short reads; wait_for_job delegates to this same poll loop.
 
         Args:
-            job_id: Job identifier returned by an async skill (e.g. script_create).
+            job_id: Job identifier returned by an asynchronous action (e.g. script:create).
             interval: Initial seconds between polls. Default 0.5s; after each poll it grows by
                 1.5x up to max_interval, so a long-running job is not polled hundreds of times.
             timeout: Total wait budget in seconds. Default 5 min.
@@ -1218,13 +1907,18 @@ class UnitySkills:
 
         Returns the final snapshot dict (with `terminal=True` on natural completion).
         """
+        summary_mode = _normalize_job_summary(summary)
         deadline = time.monotonic() + max(0.0, timeout)
         last_snapshot = None
         last_error = None
         cur = max(0.05, interval)
         while True:
             remaining = max(0.01, deadline - time.monotonic())
-            snapshot = self.get_job(job_id, _timeout=min(HEALTH_TIMEOUT, remaining))
+            if summary_mode is not None:
+                snapshot = self.get_job(job_id, _timeout=min(HEALTH_TIMEOUT, remaining),
+                                        summary=True if summary_mode == '1' else summary_mode)
+            else:
+                snapshot = self.get_job(job_id, _timeout=min(HEALTH_TIMEOUT, remaining))
             if isinstance(snapshot, dict):
                 if snapshot.get('jobId') == job_id and snapshot.get('status') not in ('error', None):
                     last_snapshot = snapshot
@@ -1278,15 +1972,18 @@ def is_auto_workflow_enabled() -> bool:
     with _workflow_lock:
         return _auto_workflow_enabled
 
-def connect(port: int = None, target: str = None, version: str = None) -> UnitySkills:
+def connect(port: int = None, target: str = None, version: str = None, *,
+            url: str = None, expect_instance: str = None) -> UnitySkills:
     """
     Create a new UnitySkills client.
     Args:
         port: Connect to specific localhost port (e.g. 8091)
         target: Connect to instance by Name or ID
         version: Connect to instance by Unity version (e.g. "6", "2022", "2022.3")
+        url: Full server URL override.
+        expect_instance: Exact instance ID. With a URL or port, pin both the ID and endpoint.
     """
-    return UnitySkills(port=port, target=target, version=version)
+    return UnitySkills(port=port, target=target, version=version, url=url, expect_instance=expect_instance)
 
 def set_unity_version(version: str):
     """
@@ -1301,7 +1998,7 @@ def set_unity_version(version: str):
     Example:
         import unity_skills
         unity_skills.set_unity_version("6")       # Switch to Unity 6
-        unity_skills.call_skill("gameobject_create", name="Cube")  # Auto-routes
+        unity_skills.call_skill("gameobject", action="create", name="Cube")  # Auto-routes
     """
     global _default_client
     _default_client = UnitySkills(version=version)
@@ -1332,7 +2029,7 @@ def plan_workflow(goal: str = None, target_output: str = None, max_depth: int = 
     Plan a multi-step workflow.
 
     Preferred usage:
-        plan_workflow(skills=[{"name": "gameobject_create", "params": {...}}, ...])
+        plan_workflow(skills=[{"name": "gameobject", "params": {"action": "create", "name": "Cube"}}, ...])
 
     Backward-compatible fallback:
         plan_workflow(goal="build player", target_output="scene")
@@ -1349,13 +2046,23 @@ def plan_workflow(goal: str = None, target_output: str = None, max_depth: int = 
         result['recommendations'] = find_skills(goal)
     if target_output:
         result['dependencyChain'] = get_skill_chain(target_output, max_depth=max_depth)
-    result['note'] = 'Pass skills=[...] to call the server-side workflow_plan aggregator.'
+    result['note'] = 'Pass skills=[...] to call the server-side workflow:plan action.'
     return result
 
 
 def call_skill(skill_name: str, **kwargs) -> Dict[str, Any]:
-    """Call a Unity skill. Single-call auto-workflow is handled by the Unity server."""
+    """Call a Unity skill by name or RESOURCE:ACTION on the default Editor."""
+    try:
+        skill_name, kwargs = _expand_action_selector(skill_name, kwargs)
+    except ValueError as exc:
+        return {'success': False, 'error': str(exc)}
     return _get_default_client().call(skill_name, **kwargs)
+
+
+def action_step(_resource_action: str, **args) -> Dict[str, Any]:
+    """Build the skill and args fields of a batch or scenario step."""
+    resource, args = _expand_action_selector(_resource_action, args, require_action=True)
+    return {'skill': resource, 'args': args}
 
 
 def get_job_status(job_id: str) -> Dict[str, Any]:
@@ -1368,18 +2075,35 @@ def get_job_logs(job_id: str, limit: int = 100) -> Dict[str, Any]:
     return _get_default_client().get_job_logs(job_id, limit=limit)
 
 
-def wait_for_job(job_id: str, timeout: float = 60.0) -> Dict[str, Any]:
+def _normalize_job_summary(summary: Union[bool, str, None]) -> Optional[str]:
+    """Validate job summary option: False/None (full), True ('1'), or 'scenario'."""
+    if summary is False or summary is None:
+        return None
+    if summary is True:
+        return '1'
+    if isinstance(summary, str) and summary.strip().lower() == 'scenario':
+        return 'scenario'
+    raise ValueError("summary must be a bool or 'scenario'")
+
+
+def wait_for_job(job_id: str, timeout: float = 60.0, summary: Union[bool, str] = False) -> Dict[str, Any]:
     """Wait for a UnitySkills job and include the final batch report when available.
 
-    Polls GET /jobs/{id} (non-blocking) until the job is terminal or `timeout` elapses;
-    does not call the blocking `job_wait` skill, so the Unity main thread is not frozen.
-    `timeout` defaults to 60s.
+    Polls GET /jobs/{id} until the job is terminal or `timeout` elapses. The Unity
+    main thread remains free between polls. `timeout` defaults to 60s.
     """
+    summary_mode = _normalize_job_summary(summary)
+    if summary_mode is not None:
+        return _get_default_client().wait_for_job(job_id, timeout=timeout,
+                                                  summary=True if summary_mode == '1' else summary_mode)
     return _get_default_client().wait_for_job(job_id, timeout=timeout)
 
 
-def get_job(job_id: str) -> Dict[str, Any]:
-    """Lightweight GET /jobs/{id} snapshot — preferred for high-frequency progress polling."""
+def get_job(job_id: str, summary: Union[bool, str] = False) -> Dict[str, Any]:
+    """Read a job snapshot; summary=True or 'scenario' requests a compact terminal result."""
+    summary_mode = _normalize_job_summary(summary)
+    if summary_mode is not None:
+        return _get_default_client().get_job(job_id, summary=True if summary_mode == '1' else summary_mode)
     return _get_default_client().get_job(job_id)
 
 
@@ -1393,8 +2117,14 @@ def get_job_progress(job_id: str, offset: int = 0) -> Dict[str, Any]:
     return _get_default_client().get_job_progress(job_id, offset=offset)
 
 
-def poll_job(job_id: str, interval: float = 0.5, timeout: float = 300.0, on_progress=None) -> Dict[str, Any]:
-    """Block until a job reaches a terminal state, polling GET /jobs/{id} every `interval` seconds."""
+def poll_job(job_id: str, interval: float = 0.5, timeout: float = 300.0, on_progress=None,
+             summary: Union[bool, str] = False) -> Dict[str, Any]:
+    """Poll until terminal; summary=True or 'scenario' requests compact terminal result snapshots."""
+    summary_mode = _normalize_job_summary(summary)
+    if summary_mode is not None:
+        return _get_default_client().poll_job(job_id, interval=interval, timeout=timeout,
+                                              on_progress=on_progress,
+                                              summary=True if summary_mode == '1' else summary_mode)
     return _get_default_client().poll_job(job_id, interval=interval, timeout=timeout, on_progress=on_progress)
 
 
@@ -1407,24 +2137,27 @@ def get_meta(force_refresh: bool = False) -> Dict[str, Any]:
 def execute_batch(steps: List[Dict[str, Any]], dry_run: bool = False,
                    continue_on_error: Optional[bool] = None, diff: bool = False,
                    mode: Optional[str] = None, *, dry_run_token: Optional[str] = None,
-                   retry_dry_run_required: bool = False) -> Dict[str, Any]:
+                   retry_dry_run_required: bool = False, wire: Optional[str] = None,
+                   summary: bool = False) -> Dict[str, Any]:
     """Execute (or dry-run) a batch of skill steps via POST /skills/batch.
 
     Example:
         execute_batch([
-            {"skill": "scene_get_info", "args": {}},
-            {"skill": "gameobject_find", "args": {"name": "Main Camera"}},
+            {"skill": "scene", "args": {"action": "get_info"}},
+            {"skill": "gameobject", "args": {"action": "find", "name": "Main Camera"}},
         ], dry_run=True)
     """
     return _get_default_client().execute_batch(
         steps, dry_run=dry_run, continue_on_error=continue_on_error, diff=diff, mode=mode,
-        dry_run_token=dry_run_token, retry_dry_run_required=retry_dry_run_required)
+        dry_run_token=dry_run_token, retry_dry_run_required=retry_dry_run_required,
+        wire=wire, summary=summary)
 
 
 def diagnose(error_limit: int = 20, include_warnings: bool = True, include_recent_jobs: bool = True) -> Dict[str, Any]:
     """One-shot Editor health snapshot — call this FIRST when triaging problems."""
     return _get_default_client().call(
-        'unity_diagnose',
+        'debug',
+        action='diagnose',
         errorLimit=error_limit,
         includeWarnings=include_warnings,
         includeRecentJobs=include_recent_jobs,
@@ -1437,8 +2170,8 @@ class WorkflowContext:
 
     Usage:
         with WorkflowContext('Create Scene', 'Build player and environment'):
-            call_skill('gameobject_create', name='Player')
-            call_skill('component_add', name='Player', componentType='Rigidbody')
+            call_skill('gameobject', action='create', name='Player')
+            call_skill('component', action='add', name='Player', componentType='Rigidbody')
     """
     def __init__(self, tag: str, description: str = ''):
         self.tag = tag
@@ -1465,7 +2198,7 @@ class WorkflowContext:
         if not wait_for_unity(timeout=10.0):
             return False
 
-        status = _get_default_client().call('workflow_session_status')
+        status = _get_default_client().call('workflow', action='status')
         if not self._matches_status(status):
             return False
 
@@ -1482,7 +2215,7 @@ class WorkflowContext:
             return False
 
         client = _get_default_client()
-        status = client.call('workflow_session_status')
+        status = client.call('workflow', action='status')
         if status.get('success'):
             current_task_id = status.get('currentTaskId')
             if not status.get('isRecording'):
@@ -1490,14 +2223,14 @@ class WorkflowContext:
             if self._task_id and current_task_id != self._task_id:
                 return True
             if self._matches_status(status):
-                retry_result = client.call('workflow_task_end')
+                retry_result = client.call('workflow', action='task_end')
                 return bool(retry_result.get('success'))
 
         return False
 
     def __enter__(self):
         global _current_workflow_active
-        start_result = _get_default_client().call('workflow_task_start', tag=self.tag, description=self.description)
+        start_result = _get_default_client().call('workflow', action='task_start', tag=self.tag, description=self.description)
         if not start_result.get('success'):
             if self._recover_started_task(start_result):
                 return self
@@ -1515,7 +2248,7 @@ class WorkflowContext:
         global _current_workflow_active
         try:
             if self._started:
-                end_result = _get_default_client().call('workflow_task_end')
+                end_result = _get_default_client().call('workflow', action='task_end')
                 if not end_result.get('success'):
                     recovered = self._recover_ended_task(end_result)
                     if exc_type is None and not recovered:
@@ -1820,6 +2553,11 @@ def search_skills(query: str, category: str = None, limit: int = 20) -> List[Dic
 _schema_cache: Dict[str, Dict[str, Any]] = {}
 _SCHEMA_CACHE_TTL = 300.0  # seconds
 
+# HttpListener's default request target/query limits vary by platform. Keep named
+# signature queries below the common 2 KiB query-string ceiling (including the
+# fixed wire parameters) so a long selector list can be split safely.
+_SIGNATURE_QUERY_LIMIT = 1800
+
 
 def get_skill_schema(force_refresh: bool = False) -> Dict[str, Any]:
     """Get the canonical machine-readable skill schema (memory + disk cached).
@@ -1844,26 +2582,164 @@ def get_skill_schema(force_refresh: bool = False) -> Dict[str, Any]:
         return {"status": "error", "error": str(e)}
 
 
-def find_skills(intent: str, top_n: int = 10, include_schema: bool = False,
-                 wire: Optional[str] = None) -> Dict[str, Any]:
+def _read_signature_schema(client: UnitySkills, action: str, names: List[str], *, notes: bool = True):
+    query = {"names": ",".join(names), "wire": "v2"}
+    if action:
+        query["action"] = action
+    if not notes:
+        query["notes"] = "0"
+    # Each read owns its HTTP session while staying pinned to the same Editor.
+    reader = UnitySkills(url=client.url, agent_id=client.agent_id, timeout=client.timeout)
+    reader._fixed_endpoint = getattr(client, '_fixed_endpoint', False)
+    reader._pin_instance({"id": client._expected_instance_id})
+    try:
+        with reader._session:
+            response = _get_with_retries(reader, f"/skills/schema?{urlencode(query)}")
+            data = response.json()
+    except (HttpTransportError, ValueError) as exc:
+        return None, {"error": str(exc)}
+    if isinstance(data, dict) and (not response.ok or data.get("errorCode") or data.get("status") == "error"):
+        return None, data
+    if (not response.ok or not isinstance(data, dict) or data.get("wire") != "v2"
+            or data.get("manifestType") != "schema" or data.get("filtered") is not True
+            or data.get("summary") or not isinstance(data.get("skills"), list)):
+        return None, {"error": "Editor did not return a scoped v2 schema", "httpStatus": response.status_code}
+    return data, None
+
+
+def _signature_query_chunks(selectors: List[str], notes: bool,
+                            action: Optional[str] = None) -> Tuple[List[List[str]], List[str]]:
+    """Split exact selectors under the conservative request-query limit."""
+    def encoded_length(items: List[str]) -> int:
+        query = {"names": ",".join(items), "wire": "v2"}
+        if action:
+            query["action"] = action
+        if not notes:
+            query["notes"] = "0"
+        return len(urlencode(query))
+
+    chunks: List[List[str]] = []
+    errors: List[str] = []
+    current: List[str] = []
+    for selector in selectors:
+        if encoded_length([selector]) > _SIGNATURE_QUERY_LIMIT:
+            errors.append(selector)
+            continue
+        candidate = current + [selector]
+        if encoded_length(candidate) <= _SIGNATURE_QUERY_LIMIT:
+            current = candidate
+        else:
+            chunks.append(current)
+            current = [selector]
+    if current:
+        chunks.append(current)
+    return chunks, errors
+
+
+def get_skill_signatures(selectors: Union[str, List[str]], *, full: bool = False, notes: bool = True,
+                         client: Optional[UnitySkills] = None) -> Dict[str, Any]:
+    """Read exact v2 signatures for NAME or RESOURCE:ACTION selectors from one Editor.
+
+    Selectors are combined into one GET per bounded query chunk using the 3.5
+    RESOURCE:ACTION selector syntax. Set notes=False to omit descriptions and tags.
+    The compact view merges actions of each resource. Set full=True for the original
+    response-envelope list. Missing or hidden selectors and server errors are reported
+    per selector without triggering an unfiltered schema fetch.
+    """
+    keys = [selectors] if isinstance(selectors, str) else selectors
+    if not keys or any(not isinstance(key, str) or not _SKILL_SELECTOR.fullmatch(key.strip())
+                       for key in keys):
+        return {"status": "error", "error": "Use NAME or RESOURCE:ACTION selectors"}
+
+    selected = {}
+    for key in keys:
+        selector = key.strip().lower()
+        name, _, action = selector.partition(":")
+        selected[selector] = (name, action)
+    unscoped = {name for name, action in selected.values() if not action}
+    try:
+        client = client or _get_default_client()
+    except (ValueError, OSError) as exc:
+        return {"status": "error", "error": str(exc)}
+
+    def read_groups(grouped):
+        # Map each name on the wire back to every requested selector it covers.
+        groups = {}
+        for key, (name, action) in selected.items():
+            group = action if grouped and name not in unscoped else ""
+            groups.setdefault(group, {}).setdefault(name if grouped else key, []).append(key)
+
+        resolved, payloads = {}, []
+        for action, requests_by_name in groups.items():
+            names = sorted(requests_by_name) if grouped else list(requests_by_name)
+            chunks, oversized = _signature_query_chunks(names, notes, action)
+            for name in oversized:
+                for key in requests_by_name[name]:
+                    resolved[key] = (None, {"error": "Selector exceeds the supported schema query length"})
+            for chunk in chunks:
+                data, error = _read_signature_schema(client, action, chunk, notes=notes)
+                entries = {}
+                if data is not None:
+                    payloads.append(data)
+                    entries = {item["name"].lower(): item for item in data["skills"]
+                               if isinstance(item, dict) and isinstance(item.get("name"), str)}
+                for item in chunk:
+                    for key in requests_by_name[item]:
+                        resolved[key] = (entries.get(selected[key][0]), error)
+        return resolved, payloads
+
+    # Preserve the original action-grouped envelope list when explicitly requested.
+    resolved, payloads = read_groups(full and notes)
+    merged, errors = {}, {}
+    for key, (name, action) in selected.items():
+        entry, error = resolved[key]
+        actions = entry.get("actions") if entry else None
+        if error is not None:
+            errors[key] = error
+        elif entry is None or (action and (not isinstance(actions, dict) or action not in actions)):
+            errors[key] = {"error": f"No visible signature for '{key}'"}
+        elif not action:
+            merged[name] = entry
+        elif name not in unscoped or name not in merged or resolved[name][0] is None:
+            skill = merged.setdefault(name, {**entry, "actions": {}})
+            skill["actions"][action] = actions[action]
+
+    result = {"status": ("partial" if merged else "error") if errors else "success"}
+    if full:
+        result["responses"] = payloads
+    else:
+        if payloads:
+            for key in ("wire", "schemaVersion", "defaults", "version", "unityVersion", "metaUrl"):
+                if key in payloads[0]:
+                    result[key] = payloads[0][key]
+        result["skills"] = list(merged.values())
+    if errors:
+        result["errors"] = errors
+    return result
+
+
+def find_skills(intent: Union[str, List[str]], top_n: int = 10, include_schema: bool = False,
+                 wire: Optional[str] = None, schema_scope: Optional[str] = None, *,
+                 notes: bool = True) -> Dict[str, Any]:
     """Server-side intent-based skill recommendation (GET /skills/recommend).
 
-    The documented discovery call when the root SKILL.md quick reference does not cover the
-    edit -- its "Everything else: one discovery call" section uses
-    `GET /skills/recommend?intent=...&includeSchema=true&topN=3&wire=v2`: one call that both
+    The root SKILL.md suggests this when you need to find an action. It uses
+    `GET /skills/recommend?intent=...&includeSchema=true&topN=3&wire=v2&schemaScope=top`: one call that both
     finds and describes the candidate skills (repeat `intent` for several needs).
 
     Uses keyword scoring: name match (3pts), tag match (2pts), description match (1pt).
     Returns top-N ranked skills with relevance scores.
 
     Args:
-        intent: Natural language description of what you want to do (e.g. "create red cube").
+        intent: Natural language description of what you want to do, or a list of distinct intents.
         top_n: Maximum number of results (default 10; server clamps to 1-50).
-        include_schema: When True, sends includeSchema=true so each result also carries
-            its parameter schema -- skip a separate get_skill_schema()/dryRun round trip
-            when this is the only skill you need.
+        include_schema: Attach parameter schemas. Wire v2 includes exact grouped signatures
+            for matched actions. Use a named schema query for another action.
         wire: Optional wire-format override, e.g. "v2" to request the slimmer v2 envelope
             (a "flags" array instead of six boolean fields, defaults omitted).
+        schema_scope: Optional v2 schema scope (top, matched, shared or full).
+        notes: With wire="v2" and include_schema=True, set False to omit signature descriptions
+            for familiar parameters. Rankings, policies and outputs are retained.
     """
     try:
         client = _get_default_client()
@@ -1872,7 +2748,11 @@ def find_skills(intent: str, top_n: int = 10, include_schema: bool = False,
             params["includeSchema"] = "true"
         if wire:
             params["wire"] = wire
-        return _get_with_retries(client, f"/skills/recommend?{urlencode(params)}").json()
+        if schema_scope:
+            params["schemaScope"] = schema_scope
+        if notes is False and include_schema and wire == "v2":
+            params["notes"] = "0"
+        return _get_with_retries(client, f"/skills/recommend?{urlencode(params, doseq=True)}").json()
     except Exception as e:
         return {"status": "error", "error": str(e)}
 
@@ -1894,7 +2774,7 @@ def health() -> bool:
         response = client._session.get(f"{client.url}/health", timeout=HEALTH_TIMEOUT)
         response.encoding = 'utf-8'
         return response.json().get("status") == "ok"
-    except (requests.exceptions.RequestException, ValueError):
+    except (HttpTransportError, ValueError):
         return False
 
 
@@ -1917,10 +2797,40 @@ def wait_for_unity(timeout: float = 10.0, check_interval: float = 1.0) -> bool:
 # Unity CLI integration (opt-in via the UnitySkills panel)
 # ============================================================
 
+_CLI_FEATURE_DEFAULTS: Dict[str, bool] = {
+    'coldStart': True,
+    'openArgs': True,
+    'cliTest': True,
+    'cliRun': False,
+    'cliBuild': False,
+    'assetsInspect': False,
+    'pipelineReadEval': False,
+    'playerDebug': False,
+}
+
+_PIPELINE_GATED_FEATURES = ('pipelineReadEval', 'playerDebug')
+
+
+def _is_unity6_editor(editor_version: str) -> bool:
+    if not isinstance(editor_version, str) or not editor_version:
+        return False
+    major = editor_version.strip().split('.', 1)[0]
+    return major.isdigit() and int(major) >= 6000
+
+
+def _normalize_cli_features(raw_features: Any) -> Dict[str, bool]:
+    source = raw_features if isinstance(raw_features, dict) else {}
+    normalized: Dict[str, bool] = {}
+    for key, default in _CLI_FEATURE_DEFAULTS.items():
+        normalized[key] = bool(source[key]) if key in source else default
+    return normalized
+
+
 def get_cli_config(project_root: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Read the Unity CLI binding config written by the UnitySkills panel.
 
-    Returns the parsed dict from <project_root>/Library/UnitySkills/cli_config.json,
+    Returns the parsed dict from <project_root>/Library/UnitySkills/cli_config.json
+    with normalized pipelineInstalled, pipelineVersion, and features fields,
     or None if the file is missing/unreadable OR 'enabled' is false — None means
     "Unity CLI is OFF for this project", so callers can gate on a single check.
     project_root defaults to the current working directory.
@@ -1930,15 +2840,67 @@ def get_cli_config(project_root: Optional[str] = None) -> Optional[Dict[str, Any
     try:
         with open(path, 'r', encoding='utf-8') as f:
             cfg = json.load(f)
-        if not cfg.get('enabled') or not cfg.get('cliPath'):
+        if not isinstance(cfg, dict) or not cfg.get('enabled') or not cfg.get('cliPath'):
             return None
         # projectPath in the file is a snapshot taken at bind time; if the project
         # was moved/renamed since, that stale path could point elsewhere. The
         # directory we actually found the config under is authoritative.
         cfg['projectPath'] = os.path.abspath(root)
+        cfg['pipelineInstalled'] = bool(cfg.get('pipelineInstalled', False))
+        pipeline_version = cfg.get('pipelineVersion')
+        cfg['pipelineVersion'] = pipeline_version if isinstance(pipeline_version, str) else ''
+        raw_features = cfg.get('features') if isinstance(cfg.get('features'), dict) else {}
+        merged_features = dict(raw_features)
+        merged_features.update(_normalize_cli_features(raw_features))
+        cfg['features'] = merged_features
         return cfg
     except (OSError, ValueError):
         return None
+
+
+def get_cli_capabilities(project_path: Optional[str] = None) -> Dict[str, Any]:
+    """Return a normalized Unity CLI & com.unity.pipeline capability summary for a project.
+
+    Missing or disabled cli_config.json returns enabled=False and all feature
+    flags False. When enabled, pipelineReadEval and playerDebug in
+    effectiveFeatures require Unity 6 (6000.0+) and pipelineInstalled=True.
+    """
+    root = os.path.abspath(project_path or os.getcwd())
+    cfg = get_cli_config(root)
+    if cfg is None:
+        disabled_features = {k: False for k in _CLI_FEATURE_DEFAULTS}
+        return {
+            'enabled': False,
+            'cliPath': '',
+            'cliVersion': '',
+            'projectPath': root,
+            'editorVersion': '',
+            'pipelineInstalled': False,
+            'pipelineVersion': '',
+            'features': dict(disabled_features),
+            'effectiveFeatures': dict(disabled_features),
+        }
+
+    editor_version = cfg.get('editorVersion') if isinstance(cfg.get('editorVersion'), str) else ''
+    cli_version = cfg.get('cliVersion') if isinstance(cfg.get('cliVersion'), str) else ''
+    pipeline_installed = bool(cfg.get('pipelineInstalled', False))
+    features = _normalize_cli_features(cfg.get('features'))
+    pipeline_ready = pipeline_installed and _is_unity6_editor(editor_version)
+    effective = {
+        key: (value and pipeline_ready if key in _PIPELINE_GATED_FEATURES else value)
+        for key, value in features.items()
+    }
+    return {
+        'enabled': True,
+        'cliPath': cfg['cliPath'],
+        'cliVersion': cli_version,
+        'projectPath': cfg['projectPath'],
+        'editorVersion': editor_version,
+        'pipelineInstalled': pipeline_installed,
+        'pipelineVersion': cfg['pipelineVersion'],
+        'features': features,
+        'effectiveFeatures': effective,
+    }
 
 
 # A cold-started Editor that never gets focus can sit idle without ticking its update loop, so the UnitySkills server
@@ -2008,7 +2970,7 @@ def wait_for_health(timeout: float = 600.0, check_interval: float = 3.0, project
             data = resp.json()
             if data.get('status') == 'ok':
                 return data
-        except (requests.exceptions.RequestException, ValueError, RuntimeError, ConnectionError):
+        except (HttpTransportError, ValueError, RuntimeError, ConnectionError):
             pass
         time.sleep(check_interval)
     return None
@@ -2021,7 +2983,7 @@ def get_server_status() -> Dict[str, Any]:
         response = client._session.get(f"{client.url}/health", timeout=HEALTH_TIMEOUT)
         response.encoding = 'utf-8'
         return response.json()
-    except requests.exceptions.ConnectionError:
+    except HttpConnectionError:
         return {'status': 'offline', 'reason': 'Server not running or Unity recompiling'}
     except Exception as e:
         return {'status': 'error', 'reason': str(e)}
@@ -2042,7 +3004,7 @@ def _permission_post(path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     """Internal helper: POSTs a JSON body to a /permission/* endpoint and returns the response JSON."""
     client = _get_default_client()
     json_data = json.dumps(payload, ensure_ascii=False)
-    response = client._session.post(
+    response = client._post(
         f"{client.url}{path}",
         data=json_data.encode('utf-8'),
         headers={'Content-Type': 'application/json; charset=utf-8'},
@@ -2070,11 +3032,12 @@ def get_permission_status(token: str = None) -> Dict[str, Any]:
         return {"status": "error", "error": str(e)}
 
 
-def grant_permission(skill: str, token: str, args: Dict[str, Any]) -> Dict[str, Any]:
+def grant_permission(skill: str, token: str, args: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Single-step grant: AI uses this to turn a ``MODE_RESTRICTED`` request into an executed result.
 
-    ``args`` must match the original skill call exactly (without ``_confirm``); the server recomputes
-    a hash from it to verify the token-args binding, preventing the AI from reusing one token against a different skill call.
+    Pass ``args=None`` to use the original request body cached with the token. If you supply
+    ``args``, they must match the original request body exactly (without ``_confirm``) for the
+    server's hash check.
 
     **Response shape (post v1.9 refactor)**: on success returns
     ``{ok: True, executed: True, skill, result: <the original skill's Execute output>}``.
@@ -2089,14 +3052,14 @@ def grant_permission(skill: str, token: str, args: Dict[str, Any]) -> Dict[str, 
 
     Example::
 
-        resp = grant_permission(skill="scene_save", token=tk, args={"path": "..."})
+        resp = grant_permission(skill="gameobject:create", token=tk, args=None)
         if resp.get("ok") and resp.get("executed"):
-            return resp["result"]  # take the skill execution result directly, no need to call scene_save again
+            return resp["result"]
 
     Args:
-        skill: Name of the skill to authorize and execute.
+        skill: Permission key for the action, or the name of a standalone skill.
         token: The ``grantRequestToken`` the server issued in the ``MODE_RESTRICTED`` error response.
-        args: The original skill call parameters (dict), without ``_confirm``.
+        args: None to use the cached body, or the original request parameters without ``_confirm``.
     """
     try:
         return _permission_post('/permission/grant',
@@ -2106,10 +3069,7 @@ def grant_permission(skill: str, token: str, args: Dict[str, Any]) -> Dict[str, 
 
 
 def approve_grant(token: str) -> Dict[str, Any]:
-    """Panel channel use: triggered by a panel button, only marks this grant as approved (single-use, not written to a permanent allowlist).
-
-    Mainly for testing; in production this should be triggered by the user clicking [Approve] in the Unity panel.
-    """
+    """Workbench answers 403: only the user can approve a grant, with [Approve] in the UnitySkills panel."""
     try:
         return _permission_post('/permission/approve', {'token': token})
     except Exception as e:
@@ -2117,7 +3077,7 @@ def approve_grant(token: str) -> Dict[str, Any]:
 
 
 def deny_grant(token: str) -> Dict[str, Any]:
-    """Panel channel use: rejects the grant request and clears the token."""
+    """Workbench answers 403: only the user can deny a grant, in the UnitySkills panel."""
     try:
         return _permission_post('/permission/deny', {'token': token})
     except Exception as e:
@@ -2125,11 +3085,7 @@ def deny_grant(token: str) -> Dict[str, Any]:
 
 
 def revoke_permission(skill: str = None, all: bool = False) -> Dict[str, Any]:
-    """[Deprecated] Use ``remove_from_allowlist`` instead.
-
-    Revokes a single skill or all allowlist entries. ``skill`` and ``all`` are mutually exclusive.
-    As of v1.9, ``/permission/revoke`` is only a forwarding alias for
-    ``/permission/allowlist/remove`` and will be removed in the next minor version.
+    """[Deprecated] Workbench answers 403: the user edits the allowlist in the UnitySkills panel.
 
     Args:
         skill: Name of the skill to revoke, mutually exclusive with ``all``.
@@ -2148,7 +3104,7 @@ def list_allowlist() -> Dict[str, Any]:
     Returns ``{allowlist: [...], count: N}``. An allowlisted skill bypasses the Approval/MODE_RESTRICTED gate
     directly, overriding high-risk ModeGate blocks such as Delete / PlayMode / Reload / RiskLevel=high; but it
     does **not bypass** the ConfirmationToken second confirmation (``_confirm`` replay still required if RequireConfirmation is on).
-    The allowlist is managed manually by the user in the Unity panel; the AI generally should not call add/remove.
+    The allowlist is managed manually by the user in the Unity panel; the add/remove endpoints answer 403.
     """
     try:
         return _permission_get('/permission/allowlist')
@@ -2157,13 +3113,7 @@ def list_allowlist() -> Dict[str, Any]:
 
 
 def add_to_allowlist(skill: str) -> Dict[str, Any]:
-    """POST /permission/allowlist/add — adds a skill to the allowlist.
-
-    Note: once allowlisted, this skill bypasses the Approval/MODE_RESTRICTED gate in every mode, **including
-    high-risk ModeGate blocks such as Delete / PlayMode / Reload / RiskLevel=high**; but it does **not bypass**
-    the ConfirmationToken second confirmation (a high-risk skill still goes through the ``_confirm`` handshake
-    when RequireConfirmation is on). Recommended only for session scenarios explicitly authorized by the user
-    (e.g. the user agrees to allowlist several skills before a batch task for convenience).
+    """Workbench answers 403: ask the user to add the skill to the allowlist in the UnitySkills panel.
 
     Args:
         skill: Name of the skill to add to the allowlist.
@@ -2175,9 +3125,7 @@ def add_to_allowlist(skill: str) -> Dict[str, Any]:
 
 
 def remove_from_allowlist(skill: str = None, all: bool = False) -> Dict[str, Any]:
-    """POST /permission/allowlist/remove — removes one or all entries from the allowlist.
-
-    Pass ``skill="..."`` to remove a single entry; pass ``all=True`` to clear all entries.
+    """Workbench answers 403: ask the user to edit the allowlist in the UnitySkills panel.
 
     Args:
         skill: Name of the skill to remove, mutually exclusive with ``all``.
@@ -2216,14 +3164,14 @@ def create_script(name: str, template: str = 'MonoBehaviour', wait_for_compile: 
     The server returns a compile `jobId` (plus `waitUrl`); waiting polls GET /jobs/{id} across the domain
     reload and attaches the job outcome as `compilation`.
     """
-    args: Dict[str, Any] = {'name': name}
+    args: Dict[str, Any] = {'action': 'create', 'scriptName': name}
     if content is not None:
         args['content'] = content
     else:
         args['template'] = template
     if folder:
         args['folder'] = folder
-    result = call_skill('script_create', **args)
+    result = call_skill('script', **args)
     job_id = result.get('jobId') if isinstance(result, dict) else None
     if wait_for_compile and job_id and result.get('success', True):
         result['compilation'] = _get_default_client().wait_for_job(job_id, timeout=timeout)
@@ -2252,7 +3200,7 @@ def _parse_cli_value(value: str) -> Any:
             return value
     return value
 
-def _read_params_file(path: str):
+def _read_params_file(path: str, option: str = '--params-file'):
     """Parameters for one skill call from a JSON object file; returns (params, None) or (None, error).
 
     utf-8-sig accepts files with and without a BOM: Windows PowerShell 5.1 `Set-Content -Encoding utf8` writes one.
@@ -2261,10 +3209,115 @@ def _read_params_file(path: str):
         with open(path, 'r', encoding='utf-8-sig') as f:
             data = json.load(f)
     except (OSError, ValueError) as e:
-        return None, f"Cannot read --params-file: {e}"
+        return None, f"Cannot read {option}: {e}"
     if not isinstance(data, dict):
-        return None, f"--params-file must contain a JSON object of parameters, got {type(data).__name__}"
+        return None, f"{option} must contain a JSON object of parameters, got {type(data).__name__}"
     return data, None
+
+
+def _run_scenario_cli(args) -> None:
+    scenario, error = _read_params_file(args.scenario, '--scenario')
+    if error:
+        report = _save_scenario_report({'status': 'error', 'passed': False, 'phase': 'input', 'error': error},
+                                       args.result_file)
+    else:
+        try:
+            client = connect(port=args.port, url=args.url, version=args.unity_version,
+                             expect_instance=args.expect_instance)
+        except ValueError as exc:
+            report = _save_scenario_report({'status': 'error', 'passed': False, 'phase': 'connection', 'error': str(exc)},
+                                           args.result_file)
+        else:
+            job_timeout = DEFAULT_SCENARIO_JOB_TIMEOUT if args.job_timeout is None else args.job_timeout
+            report = client.verify_scenario(scenario, job_timeout=job_timeout, result_file=args.result_file)
+    if report.get('resultFile') or (report['passed'] and 'resultFileError' not in report):
+        output = {key: value for key, value in report.items() if key not in ('dryRun', 'execution', 'job')}
+    else:
+        output = report
+    print(json.dumps(output, ensure_ascii=False, separators=(',', ':')))
+    if not report['passed'] or 'resultFileError' in report:
+        sys.exit(1)
+
+
+def _summarize_cli_result(result: Dict[str, Any]) -> tuple:
+    """Summarize a skill or batch response and report whether it contains failures."""
+    result_fields = {
+        'status', 'success', 'valid', 'passed', 'mode', 'dryRun', 'transactional', 'rolledBack',
+        'rollbackReliability', 'reverted', 'executed', 'failed', 'skipped', 'total', 'totalItems',
+        'totalMatched', 'count', 'hasMore', 'nextOffset', 'truncated', 'skill', 'action', 'kind',
+        'index', 'target', 'targetName', 'targetPath', 'name', 'guid', 'path', 'assetPath', 'instance',
+        'waitUrl', 'dryRunToken', 'confirmToken',
+    }
+    error_fields = (
+        'error', 'errorCode', 'message', 'details', 'validation', 'suggestedFixes', 'relatedSkills',
+        'retryStrategy', 'retryAfterSeconds', 'requestOutcomeUnknown', 'transportError', 'hint',
+        'suggestion', 'suggestions', 'candidates', 'warnings', 'resolutionNotes', 'reason', 'revertReason',
+        'resultSummary',
+    )
+    failed = (
+        str(result.get('status', '')).lower() in {
+            'error', 'failed', 'partial', 'rolled_back', 'rejected', 'cancelled', 'interrupted', 'timeout', 'timed_out',
+        }
+        or any(result.get(key) is False for key in ('success', 'valid', 'passed'))
+        or any(result.get(key) is True for key in ('rolledBack', 'reverted', 'requestOutcomeUnknown'))
+        or any(result.get(key) for key in ('error', 'errorCode', 'failed', 'failCount', 'failedCount'))
+    )
+    summary = {
+        key: value for key, value in result.items()
+        if (key in result_fields or key.endswith(('Count', 'Id'))) and isinstance(value, (str, int, float))
+    }
+
+    body = result.get('result')
+    if isinstance(body, dict):
+        body_summary, body_failed = _summarize_cli_result(body)
+        # A batch step can retain a successful result after its execution is rolled back.
+        if failed and body_summary.get('success') is True:
+            body_summary.pop('success')
+        summary = {**body_summary, **summary} if failed else {**summary, **body_summary}
+        failed = failed or body_failed
+    if failed:
+        summary.update({key: result[key] for key in error_fields if result.get(key) is not None})
+        if isinstance(summary.get('error'), dict):
+            summarized_error, _ = _summarize_cli_result(summary['error'])
+            summary['error'] = summarized_error or summary['error']
+
+    results = result.get('results')
+    if isinstance(results, list):
+        item_errors = []
+        for index, entry in enumerate(results):
+            if isinstance(entry, dict):
+                item_summary, item_failed = _summarize_cli_result(entry)
+                if item_failed:
+                    item_summary['index'] = entry.get('index', index)
+                    item_errors.append(item_summary)
+        if item_errors:
+            summary['failedResults'] = summary.get('failedResults', []) + item_errors
+            failed = True
+    return summary, failed
+
+
+def _print_cli_result(result: Any, result_file: Optional[str]) -> None:
+    if result_file is None:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    path = Path(result_file)
+    try:
+        _write_result_file(path, result)
+    except (OSError, TypeError, ValueError) as exc:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        print(f"[unity-skills] Cannot save result to {path}: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if isinstance(result, dict):
+        summary, failed = _summarize_cli_result(result)
+    else:
+        summary = {'error': 'Unity returned a non-object JSON response.'}
+        failed = True
+    summary['resultFile'] = str(path)
+    print(json.dumps(summary, ensure_ascii=False, separators=(',', ':')))
+    if failed:
+        sys.exit(1)
 
 
 def _module_helper_names() -> set:
@@ -2279,6 +3332,705 @@ def _module_helper_names() -> set:
         and not name.startswith('_')
         and getattr(obj, '__module__', None) == __name__
     }
+
+
+_SCENARIO_METADATA_KEYS = ('name', 'description', 'tags', 'schemaVersion')
+
+UPM_PACKAGE_NAME = 'com.besty.unity-skills'
+UPM_STABLE_GIT_URL = 'https://github.com/quocbr/UnitySkills.git?path=/upstream/besty-unity-skills/SkillsForUnity#main'
+BOOTSTRAP_SIGNAL_TTL_SECONDS = 900
+
+_PROJECT_SCAN_SKIP_DIRS = {
+    '.git', 'Library', 'Temp', 'Obj', 'Logs', 'UserSettings', 'Builds',
+    'node_modules', '.venv', 'venv', '__pycache__', '.vs', '.idea',
+}
+
+_KNOWN_FRAMEWORK_PACKAGES = (
+    ('com.unity.render-pipelines.universal', 'URP'),
+    ('com.unity.render-pipelines.high-definition', 'HDRP'),
+    ('com.unity.addressables', 'Addressables'),
+    ('com.unity.cinemachine', 'Cinemachine'),
+    ('com.unity.inputsystem', 'Input System'),
+    ('com.unity.netcode.gameobjects', 'Netcode for GameObjects'),
+    ('com.unity.localization', 'Localization'),
+    ('com.unity.probuilder', 'ProBuilder'),
+    ('com.unity.behavior', 'Unity Behavior'),
+    ('com.unity.xr.interaction.toolkit', 'XR Interaction Toolkit'),
+    ('com.unity.ui', 'UI Toolkit'),
+    ('com.unity.ugui', 'uGUI'),
+    ('com.unity.pipeline', 'Unity Pipeline'),
+    ('com.tuyoogame.yooasset', 'YooAsset'),
+    ('com.code-philosophy.hybridclr', 'HybridCLR'),
+    ('com.cysharp.unitask', 'UniTask'),
+    ('com.cysharp.r3', 'R3'),
+    ('jp.hadashikick.vcontainer', 'VContainer'),
+    ('com.demigiant.dotween', 'DOTween'),
+    ('com.kyrylokuzyk.primetween', 'PrimeTween'),
+    ('com.esotericsoftware.spine.spine-unity', 'Spine'),
+    ('com.focus-creative-games.luban', 'Luban'),
+)
+
+
+def _is_unity_project_dir(directory: Path) -> bool:
+    return (directory / 'ProjectSettings' / 'ProjectVersion.txt').is_file() and (
+        directory / 'Packages' / 'manifest.json'
+    ).is_file()
+
+
+def _find_unity_projects(root_dir: Union[str, Path], max_depth: int = 2) -> List[Path]:
+    root = Path(root_dir).resolve()
+    if _is_unity_project_dir(root):
+        return [root]
+    found: List[Path] = []
+
+    def walk(current: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            if entry.name in _PROJECT_SCAN_SKIP_DIRS or entry.name.startswith('.'):
+                continue
+            if _is_unity_project_dir(entry):
+                found.append(entry)
+                continue
+            walk(entry, depth + 1)
+
+    walk(root, 1)
+    return found
+
+
+def _read_unity_editor_version(project_dir: Path) -> str:
+    version_file = project_dir / 'ProjectSettings' / 'ProjectVersion.txt'
+    try:
+        text = version_file.read_text(encoding='utf-8-sig', errors='replace')
+    except OSError:
+        return ''
+    match = re.search(r'^m_EditorVersion:\s*(\S+)', text, re.MULTILINE)
+    return match.group(1).strip() if match else ''
+
+
+def _read_manifest_dependencies(project_dir: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    manifest_path = project_dir / 'Packages' / 'manifest.json'
+    try:
+        raw = manifest_path.read_text(encoding='utf-8-sig')
+        data = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+    if not isinstance(data, dict):
+        return None, 'Packages/manifest.json root must be a JSON object.'
+    return data, None
+
+
+def _detect_json_indent(raw_text: str) -> int:
+    for line in raw_text.splitlines():
+        stripped = line.lstrip(' ')
+        if stripped.startswith('"dependencies"') or stripped.startswith('"'):
+            spaces = len(line) - len(stripped)
+            if spaces in (2, 4):
+                return spaces
+    return 2
+
+
+def _check_git_available() -> Dict[str, Any]:
+    try:
+        proc = subprocess.run(['git', '--version'], capture_output=True, text=True, timeout=5)
+        if proc.returncode == 0:
+            return {'available': True, 'version': (proc.stdout or proc.stderr).strip()}
+        return {'available': False, 'error': (proc.stderr or proc.stdout).strip() or f'exit {proc.returncode}'}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {'available': False, 'error': str(exc)}
+
+
+def _inspect_skill_dir(path: Path) -> Dict[str, Any]:
+    is_symlink = path.is_symlink()
+    has_skill = (path / 'SKILL.md').is_file()
+    if not has_skill and not is_symlink:
+        return {'installed': False, 'path': str(path)}
+    scripts = path / 'scripts'
+    has_panel_stamp = (scripts / 'install_manifest.json').is_file() or (scripts / 'agent_config.json').is_file()
+    externally_managed = is_symlink or (has_skill and (scripts / 'unity_skills.py').is_file() and not has_panel_stamp)
+    version = None
+    if (scripts / 'agent_config.json').is_file():
+        try:
+            version = json.loads((scripts / 'agent_config.json').read_text(encoding='utf-8-sig')).get('version')
+        except (OSError, ValueError):
+            pass
+    if not version and (scripts / 'unity_skills.py').is_file():
+        try:
+            m = re.search(r'^__version__\s*=\s*"([^"]+)"', (scripts / 'unity_skills.py').read_text(encoding='utf-8-sig'), re.MULTILINE)
+            if m:
+                version = m.group(1)
+        except OSError:
+            pass
+    return {
+        'installed': has_skill,
+        'path': str(path),
+        'symlink': is_symlink,
+        'externallyManaged': externally_managed,
+        'version': version,
+    }
+
+
+def _detect_agent_installs(project_dir: Optional[Path] = None) -> Dict[str, Any]:
+    home = Path.home()
+    kimi_env = os.environ.get('KIMI_CODE_HOME', '').strip()
+    kimi_home = Path(os.path.expanduser(kimi_env)) if kimi_env else (home / '.kimi-code')
+    proj = project_dir or Path.cwd()
+    shared_proj = _inspect_skill_dir(proj / '.agents' / 'skills' / 'unity-skills')
+    shared_glob = _inspect_skill_dir(home / '.agents' / 'skills' / 'unity-skills')
+    shared_active = bool(shared_proj['installed'] or shared_glob['installed'])
+    specs = {
+        'claude_code': (proj / '.claude' / 'skills' / 'unity-skills', home / '.claude' / 'skills' / 'unity-skills', False),
+        'codex': (proj / '.agents' / 'skills' / 'unity-skills', home / '.agents' / 'skills' / 'unity-skills', False),
+        'antigravity': (proj / '.agents' / 'skills' / 'unity-skills', home / '.gemini' / 'config' / 'skills' / 'unity-skills', True),
+        'cursor': (proj / '.cursor' / 'skills' / 'unity-skills', home / '.cursor' / 'skills' / 'unity-skills', True),
+        'opencode': (proj / '.opencode' / 'skills' / 'unity-skills', home / '.config' / 'opencode' / 'skills' / 'unity-skills', True),
+        'kimi_code': (proj / '.kimi-code' / 'skills' / 'unity-skills', kimi_home / 'skills' / 'unity-skills', True),
+    }
+    report: Dict[str, Any] = {
+        'sharedAgents': {'project': shared_proj, 'global': shared_glob},
+        'agents': {},
+    }
+    for key, (p_path, g_path, supports_shared) in specs.items():
+        p_info = _inspect_skill_dir(p_path)
+        g_info = _inspect_skill_dir(g_path)
+        entry: Dict[str, Any] = {'project': p_info, 'global': g_info}
+        if supports_shared and not p_info['installed'] and not g_info['installed'] and shared_active:
+            entry['sharedActive'] = True
+        report['agents'][key] = entry
+    return report
+
+
+def _probe_live_instances() -> List[Dict[str, Any]]:
+    live: List[Dict[str, Any]] = []
+    seen_ports = set()
+    candidates = [entry['port'] for entry in _registry_entries()]
+    for port in range(PORT_RANGE_START, PORT_RANGE_END + 1):
+        if port not in candidates:
+            candidates.append(port)
+    for port in candidates:
+        if port in seen_ports:
+            continue
+        seen_ports.add(port)
+        try:
+            resp = _http_get(f'http://localhost:{port}/health?summary=1', timeout=0.6)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and data.get('status') == 'ok':
+                    live.append({
+                        'port': port,
+                        'instanceId': data.get('instanceId'),
+                        'projectName': data.get('projectName'),
+                        'projectPath': data.get('projectPath'),
+                        'currentMode': data.get('currentMode'),
+                        'surfaceProfile': data.get('surfaceProfile'),
+                        'editorFocused': data.get('editorFocused'),
+                    })
+        except (HttpTransportError, ValueError):
+            continue
+    return live
+
+
+def doctor(project_root: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """Inspect workspace Unity projects, UPM package presence, git availability, live Editors, and IDE skill installs."""
+    workspace = Path(project_root).resolve() if project_root else Path.cwd().resolve()
+    projects = _find_unity_projects(workspace)
+    project_infos = []
+    for proj in projects:
+        manifest, err = _read_manifest_dependencies(proj)
+        deps = manifest.get('dependencies') if isinstance(manifest, dict) and isinstance(manifest.get('dependencies'), dict) else {}
+        pkg_spec = deps.get(UPM_PACKAGE_NAME)
+        project_infos.append({
+            'path': str(proj),
+            'name': proj.name,
+            'unityVersion': _read_unity_editor_version(proj),
+            'hasUnitySkillsPackage': pkg_spec is not None,
+            'packageSpec': pkg_spec,
+            **({'manifestError': err} if err else {}),
+        })
+
+    git_info = _check_git_available()
+    live = _probe_live_instances()
+    primary_project = projects[0] if len(projects) == 1 else workspace
+    installs = _detect_agent_installs(primary_project)
+
+    ready = False
+    next_action = 'No Unity project detected in this workspace.'
+    if len(project_infos) == 1:
+        p = project_infos[0]
+        matched_live = [inst for inst in live if _project_path_match_score(p['path'], inst.get('projectPath') or '') > 0]
+        if matched_live:
+            ready = True
+            next_action = f"Connected to live Editor on port {matched_live[0]['port']}."
+        elif p['hasUnitySkillsPackage']:
+            next_action = 'UPM package is already installed; open Unity and start the server in Window > UnitySkills (Alt+Shift+U).'
+        elif not git_info['available']:
+            next_action = 'Install Git on PATH first, then add com.besty.unity-skills via Package Manager or --bootstrap --apply.'
+        else:
+            next_action = 'UPM package is missing; ask the user for approval, then run --bootstrap --apply.'
+    elif len(project_infos) > 1:
+        next_action = 'Multiple Unity projects detected; pass --project <path> to select one.'
+
+    return {
+        'status': 'ok',
+        'clientVersion': __version__,
+        'workspace': str(workspace),
+        'unityProjects': project_infos,
+        'git': git_info,
+        'activeInstances': live,
+        'agentInstalls': installs,
+        'ready': ready,
+        'nextAction': next_action,
+    }
+
+
+def _resolve_bootstrap_url(channel: str = 'stable', git_ref: Optional[str] = None) -> str:
+    # Upstream's beta branch and version tags do not exist in the Workbench repository.
+    if str(channel or 'stable').strip().lower() == 'beta':
+        raise ValueError('Workbench has no beta channel. Omit --beta to install its main branch.')
+    ref = (git_ref or '').strip().lstrip('#') or 'main'
+    if ref != 'main' and not re.fullmatch(r'[0-9a-fA-F]{40}', ref):
+        raise ValueError(f"--ref '{ref}' is not supported: Workbench installs from https://github.com/quocbr/UnitySkills, "
+                         "so upstream tags do not apply. Use main or a full 40-character commit hash of that repository.")
+    return f"{UPM_STABLE_GIT_URL.rsplit('#', 1)[0]}#{ref}"
+
+
+def bootstrap_project(project_root: Optional[Union[str, Path]] = None, *, channel: str = 'stable',
+                      git_ref: Optional[str] = None, apply: bool = False,
+                      wait_seconds: float = 120.0) -> Dict[str, Any]:
+    """Preview (default) or apply first-run UPM setup in Packages/manifest.json + one-shot bootstrap_autostart.json."""
+    workspace = Path(project_root).resolve() if project_root else Path.cwd().resolve()
+    projects = _find_unity_projects(workspace)
+    if not projects:
+        return {'status': 'error', 'error': f'No Unity project found under {workspace}.', 'applied': False}
+    if len(projects) > 1:
+        return {
+            'status': 'error',
+            'error': 'Multiple Unity projects found; specify --project <path>.',
+            'unityProjects': [str(p) for p in projects],
+            'applied': False,
+        }
+
+    project_dir = projects[0]
+    manifest_path = project_dir / 'Packages' / 'manifest.json'
+    manifest, err = _read_manifest_dependencies(project_dir)
+    if err or manifest is None:
+        return {'status': 'error', 'error': f'Cannot read {manifest_path}: {err}', 'applied': False}
+
+    deps = manifest.get('dependencies')
+    if not isinstance(deps, dict):
+        return {'status': 'error', 'error': f'{manifest_path} is missing a "dependencies" object.', 'applied': False}
+
+    if UPM_PACKAGE_NAME in deps:
+        return {
+            'status': 'already_installed',
+            'applied': False,
+            'projectPath': str(project_dir),
+            'manifestPath': str(manifest_path),
+            'existingSpec': deps[UPM_PACKAGE_NAME],
+            'message': 'com.besty.unity-skills is already present in Packages/manifest.json (left untouched).',
+        }
+
+    try:
+        package_url = _resolve_bootstrap_url(channel=channel, git_ref=git_ref)
+    except ValueError as exc:
+        return {'status': 'error', 'error': str(exc), 'applied': False}
+    signal_path = project_dir / 'Library' / 'UnitySkills' / 'bootstrap_autostart.json'
+    now_iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    signal_payload = {
+        'schemaVersion': 1,
+        'createdAtUtc': now_iso,
+        'ttlSeconds': BOOTSTRAP_SIGNAL_TTL_SECONDS,
+        'source': 'skill-bootstrap',
+    }
+    git_info = _check_git_available()
+
+    if not apply:
+        return {
+            'status': 'dry_run',
+            'applied': False,
+            'projectPath': str(project_dir),
+            'unityVersion': _read_unity_editor_version(project_dir),
+            'manifestPath': str(manifest_path),
+            'dependencyEntry': {UPM_PACKAGE_NAME: package_url},
+            'signalPath': str(signal_path),
+            'signalPayload': signal_payload,
+            'git': git_info,
+            'message': 'Preview only. Ask the user for explicit approval, then rerun with --apply.',
+        }
+
+    if not git_info['available']:
+        return {
+            'status': 'error',
+            'applied': False,
+            'projectPath': str(project_dir),
+            'git': git_info,
+            'error': 'Git is not available on PATH; Unity Package Manager requires Git for Git URL packages.',
+        }
+
+    raw_manifest = manifest_path.read_text(encoding='utf-8-sig')
+    indent = _detect_json_indent(raw_manifest)
+    new_deps = dict(deps)
+    new_deps[UPM_PACKAGE_NAME] = package_url
+    updated_manifest = dict(manifest)
+    updated_manifest['dependencies'] = new_deps
+
+    rendered = json.dumps(updated_manifest, ensure_ascii=False, indent=indent) + '\n'
+    tmp_manifest = manifest_path.with_suffix('.json.tmp')
+    try:
+        tmp_manifest.write_text(rendered, encoding='utf-8')
+        os.replace(tmp_manifest, manifest_path)
+    finally:
+        if tmp_manifest.exists():
+            try:
+                tmp_manifest.unlink()
+            except OSError:
+                pass
+
+    signal_path.parent.mkdir(parents=True, exist_ok=True)
+    _write_result_file(signal_path, signal_payload)
+
+    result: Dict[str, Any] = {
+        'status': 'applied',
+        'applied': True,
+        'projectPath': str(project_dir),
+        'manifestPath': str(manifest_path),
+        'dependencyEntry': {UPM_PACKAGE_NAME: package_url},
+        'signalPath': str(signal_path),
+        'connected': False,
+        'nextStep': 'Open or focus the Unity Editor window so Package Manager resolves and compiles the package.',
+    }
+    if wait_seconds and wait_seconds > 0:
+        health_payload = wait_for_health(
+            timeout=float(wait_seconds),
+            check_interval=2.0,
+            project_root=str(project_dir),
+            wake_after=min(15.0, float(wait_seconds) / 2.0),
+        )
+        if isinstance(health_payload, dict) and health_payload.get('status') == 'ok':
+            result['connected'] = True
+            result['health'] = health_payload
+            result['nextStep'] = 'Connected to UnitySkills REST server; ready to proceed.'
+    return result
+
+
+def _slugify_skill_name(raw_name: str) -> str:
+    slug = re.sub(r'[^a-z0-9]+', '-', (raw_name or 'unity-project').strip().lower()).strip('-')
+    slug = re.sub(r'-{2,}', '-', slug) or 'unity-project'
+    if not slug.startswith('unity-'):
+        slug = f'unity-{slug}'
+    if not slug.endswith('-conventions'):
+        slug = f'{slug}-conventions'
+    return slug[:64].strip('-')
+
+
+def scout_project(project_root: Optional[Union[str, Path]] = None, *, include_live_health: bool = True) -> Dict[str, Any]:
+    """Scan a Unity project's stack, asmdefs, folder layout, and C# conventions (optionally enriched with live /health)."""
+    workspace = Path(project_root).resolve() if project_root else Path.cwd().resolve()
+    projects = _find_unity_projects(workspace)
+    if not projects:
+        return {'status': 'error', 'error': f'No Unity project found under {workspace}.'}
+    if len(projects) > 1:
+        return {'status': 'error', 'error': 'Multiple Unity projects found; specify --project <path>.',
+                'unityProjects': [str(p) for p in projects]}
+
+    project_dir = projects[0]
+    unity_version = _read_unity_editor_version(project_dir)
+    manifest, _ = _read_manifest_dependencies(project_dir)
+    deps = manifest.get('dependencies') if isinstance(manifest, dict) and isinstance(manifest.get('dependencies'), dict) else {}
+
+    render_pipeline = 'Built-in'
+    if 'com.unity.render-pipelines.universal' in deps:
+        render_pipeline = 'URP'
+    elif 'com.unity.render-pipelines.high-definition' in deps:
+        render_pipeline = 'HDRP'
+
+    frameworks = []
+    for pkg_id, label in _KNOWN_FRAMEWORK_PACKAGES:
+        if pkg_id in deps:
+            frameworks.append({'package': pkg_id, 'name': label, 'version': deps[pkg_id]})
+
+    assets_dir = project_dir / 'Assets'
+    top_folders: List[str] = []
+    if assets_dir.is_dir():
+        top_folders = sorted(
+            entry.name for entry in assets_dir.iterdir()
+            if entry.is_dir() and not entry.name.startswith('.')
+        )[:30]
+
+    asmdefs = []
+    if assets_dir.is_dir():
+        for asm_path in sorted(assets_dir.rglob('*.asmdef'))[:50]:
+            try:
+                data = json.loads(asm_path.read_text(encoding='utf-8-sig'))
+                asmdefs.append({
+                    'name': data.get('name', asm_path.stem),
+                    'path': asm_path.relative_to(project_dir).as_posix(),
+                    'references': data.get('references') if isinstance(data.get('references'), list) else [],
+                    'includePlatforms': data.get('includePlatforms') if isinstance(data.get('includePlatforms'), list) else [],
+                })
+            except (OSError, ValueError):
+                continue
+
+    namespaces: Dict[str, int] = {}
+    script_samples = 0
+    if assets_dir.is_dir():
+        for cs_path in sorted(assets_dir.rglob('*.cs'))[:80]:
+            script_samples += 1
+            try:
+                head = cs_path.read_text(encoding='utf-8-sig', errors='ignore')[:2048]
+            except OSError:
+                continue
+            m = re.search(r'^\s*namespace\s+([A-Za-z0-9_.]+)', head, re.MULTILINE)
+            if m:
+                ns = m.group(1)
+                namespaces[ns] = namespaces.get(ns, 0) + 1
+    top_namespaces = [ns for ns, _ in sorted(namespaces.items(), key=lambda kv: (-kv[1], kv[0]))[:10]]
+
+    live_health = None
+    if include_live_health:
+        for inst in _probe_live_instances():
+            if _project_path_match_score(str(project_dir), inst.get('projectPath') or '') > 0:
+                try:
+                    resp = _http_get(f"http://localhost:{inst['port']}/health?summary=1", timeout=1.0)
+                    if resp.status_code == 200:
+                        live_health = resp.json()
+                except (HttpTransportError, ValueError):
+                    pass
+                break
+
+    return {
+        'status': 'ok',
+        'projectName': project_dir.name,
+        'projectPath': str(project_dir),
+        'unityVersion': unity_version,
+        'renderPipeline': render_pipeline,
+        'frameworks': frameworks,
+        'topAssetFolders': top_folders,
+        'asmdefs': asmdefs,
+        'sampleScriptCount': script_samples,
+        'topNamespaces': top_namespaces,
+        'activeDesignDocs': live_health.get('activeDesignDocs', []) if isinstance(live_health, dict) else [],
+        'suggestedSkillName': _slugify_skill_name(project_dir.name),
+    }
+
+
+def render_project_conventions_skill(scout_data: Dict[str, Any], skill_name: Optional[str] = None) -> Tuple[str, str]:
+    """Render an Agent Skills compliant project-conventions SKILL.md (<= 250 char description, no BOM)."""
+    name = _slugify_skill_name(skill_name) if skill_name else scout_data.get('suggestedSkillName') or _slugify_skill_name(scout_data.get('projectName', 'unity-project'))
+    proj_name = scout_data.get('projectName', 'this Unity project')
+    pipeline = scout_data.get('renderPipeline', 'Built-in')
+    unity_ver = scout_data.get('unityVersion') or 'Unity'
+    description = f"Project-specific Unity architecture, asmdef boundaries, and coding conventions for {proj_name} ({unity_ver}, {pipeline}). Read before creating or refactoring scripts, prefabs, or assets."
+    if len(description) > 245:
+        description = description[:242].rstrip() + '...'
+
+    fw_lines = [f"- `{fw['name']}` (`{fw['package']}`: `{fw['version']}`)" for fw in scout_data.get('frameworks', [])]
+    asm_lines = [
+        f"- `{a['name']}` (`{a['path']}`) -> refs: {', '.join(a['references']) if a['references'] else 'none'}"
+        for a in scout_data.get('asmdefs', [])[:20]
+    ]
+    folder_lines = [f"- `Assets/{folder}/`" for folder in scout_data.get('topAssetFolders', [])[:20]]
+    ns_lines = [f"- `{ns}`" for ns in scout_data.get('topNamespaces', [])]
+    design_docs = scout_data.get('activeDesignDocs') or []
+
+    sections = [
+        '---',
+        f'name: {name}',
+        f'description: {description}',
+        '---',
+        '',
+        f'# {proj_name} — Unity Project Conventions',
+        '',
+        '## Technical Baseline',
+        f'- **Unity Version**: `{unity_ver}`',
+        f'- **Render Pipeline**: `{pipeline}`',
+        '',
+        '## Detected Frameworks & Packages',
+        *(fw_lines or ['- Standard Unity built-in packages only.']),
+        '',
+        '## Assembly Definitions (`asmdef`)',
+        *(asm_lines or ['- No custom `.asmdef` detected yet (default `Assembly-CSharp`).']),
+        '',
+        '## Top-Level `Assets/` Layout',
+        *(folder_lines or ['- Inspect `Assets/` before adding new root directories.']),
+        '',
+        '## Observed C# Namespaces',
+        *(ns_lines or ['- Confirm team namespace convention before adding new scripts.']),
+    ]
+    if design_docs:
+        sections.extend([
+            '',
+            '## Active UnitySkills Design Guides',
+            *[f'- `{doc}`' for doc in design_docs],
+        ])
+    sections.extend([
+        '',
+        '## Project Guardrails',
+        '- Respect existing `asmdef` boundaries; never add circular assembly references.',
+        '- Follow existing folder structure and naming conventions instead of introducing parallel roots.',
+        '- Prefer `unity-skills` REST actions for scene/prefab/asset edits and verify changes before finishing.',
+        '',
+    ])
+    return name, '\n'.join(sections)
+
+
+def write_project_conventions_skill(project_root: Optional[Union[str, Path]] = None, *,
+                                    skill_name: Optional[str] = None,
+                                    output_dir: Optional[Union[str, Path]] = None,
+                                    force: bool = False) -> Dict[str, Any]:
+    """Scout a Unity project and write `.agents/skills/<name>/SKILL.md` for team-wide cross-agent sharing."""
+    scout = scout_project(project_root)
+    if scout.get('status') != 'ok':
+        return scout
+    name, content = render_project_conventions_skill(scout, skill_name=skill_name)
+    base_dir = Path(output_dir).resolve() if output_dir else (Path(scout['projectPath']) / '.agents' / 'skills' / name)
+    skill_path = base_dir / 'SKILL.md'
+    if skill_path.exists() and not force:
+        return {
+            'status': 'exists',
+            'written': False,
+            'skillName': name,
+            'skillPath': str(skill_path),
+            'error': f'{skill_path} already exists; pass --force to overwrite.',
+        }
+    base_dir.mkdir(parents=True, exist_ok=True)
+    skill_path.write_bytes(content.encode('utf-8'))
+    return {
+        'status': 'ok',
+        'written': True,
+        'skillName': name,
+        'skillPath': str(skill_path),
+        'bytes': len(content.encode('utf-8')),
+        'scout': scout,
+    }
+
+
+def capture_visual_diff(before_path: str, after_path: str, *, diff_path: Optional[str] = None,
+                        threshold: int = 5, include_occlusion: bool = False,
+                        client: Optional[UnitySkills] = None) -> Dict[str, Any]:
+    """Compare two captured PNG frames via visual_capture:compare and optionally append UI occlusion diagnostics."""
+    active_client = client or _get_default_client()
+    params: Dict[str, Any] = {'action': 'compare', 'beforePath': before_path, 'afterPath': after_path, 'threshold': int(threshold)}
+    if diff_path:
+        params['diffPath'] = diff_path
+    compare_res = active_client.call('visual_capture', **params)
+    out: Dict[str, Any] = {'compare': compare_res, 'success': bool(compare_res.get('success'))}
+    if include_occlusion:
+        out['occlusion'] = active_client.call('ui_runtime', action='check_occlusion')
+    return out
+
+
+def create_scenario_template(path: Union[str, Path], *, name: Optional[str] = None,
+                             execution_mode: str = 'play', force: bool = False) -> Dict[str, Any]:
+    """Write a starter reusable *.scenario.json asset compatible with --scenario and --scenario-dir."""
+    target = Path(path).resolve()
+    if target.exists() and not force:
+        return {'status': 'exists', 'written': False, 'path': str(target),
+                'error': f'{target} already exists; pass --force to overwrite.'}
+    scenario_name = name or target.stem.replace('.scenario', '')
+    template = {
+        'schemaVersion': 1,
+        'name': scenario_name,
+        'description': f'Reusable PlayMode regression scenario for {scenario_name}.',
+        'tags': ['regression'],
+        'executionMode': execution_mode,
+        'timeoutSeconds': 30,
+        'captureOnFailure': True,
+        'steps': [
+            {'kind': 'wait_frames', 'frames': 2},
+            {
+                'kind': 'assert',
+                'skill': 'editor',
+                'args': {'action': 'get_state'},
+                'select': 'isPlaying',
+                'expected': execution_mode == 'play',
+            },
+        ],
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _write_result_file(target, template)
+    return {'status': 'ok', 'written': True, 'path': str(target), 'name': scenario_name}
+
+
+def _discover_scenario_files(directory: Union[str, Path]) -> List[Path]:
+    root = Path(directory).resolve()
+    if not root.is_dir():
+        return []
+    files = [
+        p for p in root.rglob('*.json')
+        if p.is_file() and (p.name.endswith('.scenario.json') or p.name.endswith('.unityskills-scenario.json'))
+    ]
+    return sorted(files, key=lambda p: p.as_posix().lower())
+
+
+def run_scenario_suite(directory: Union[str, Path], *, tag: Optional[str] = None,
+                       job_timeout: float = DEFAULT_SCENARIO_JOB_TIMEOUT,
+                       result_file: Optional[Union[str, Path]] = None,
+                       client: Optional[UnitySkills] = None) -> Dict[str, Any]:
+    """Discover and execute reusable *.scenario.json files in deterministic order."""
+    root = Path(directory).resolve()
+    if not root.is_dir():
+        report = {'status': 'error', 'passed': False, 'directory': str(root),
+                  'error': f'Scenario directory does not exist: {root}', 'total': 0, 'passedCount': 0, 'failedCount': 0, 'results': []}
+        return _save_scenario_report(report, result_file)
+
+    files = _discover_scenario_files(root)
+    active_client = client or _get_default_client()
+    results: List[Dict[str, Any]] = []
+    skipped = 0
+    tag_filter = tag.strip().lower() if isinstance(tag, str) and tag.strip() else None
+
+    for file_path in files:
+        scenario, err = _read_params_file(str(file_path), '--scenario-dir')
+        rel = file_path.relative_to(root).as_posix()
+        if err or not isinstance(scenario, dict):
+            results.append({'file': rel, 'status': 'error', 'passed': False, 'error': err or 'Invalid scenario JSON'})
+            continue
+        tags = [str(t).strip().lower() for t in (scenario.get('tags') or []) if isinstance(t, str)]
+        if tag_filter and tag_filter not in tags:
+            skipped += 1
+            continue
+        one = active_client.verify_scenario(scenario, job_timeout=job_timeout)
+        assertions = one.get('assertions') or []
+        entry: Dict[str, Any] = {
+            'file': rel,
+            'name': one.get('name') or scenario.get('name') or file_path.stem,
+            'tags': scenario.get('tags') if isinstance(scenario.get('tags'), list) else [],
+            'status': one.get('status'),
+            'passed': bool(one.get('passed')),
+            'jobId': one.get('jobId'),
+            'assertionsCount': len(assertions),
+            'failedAssertionsCount': sum(1 for a in assertions if a.get('passed') is not True),
+        }
+        if one.get('error'):
+            entry['error'] = one['error']
+        if one.get('failureEvidence'):
+            entry['failureEvidence'] = one['failureEvidence']
+        results.append(entry)
+
+    passed_count = sum(1 for item in results if item['passed'])
+    failed_count = len(results) - passed_count
+    all_passed = len(results) > 0 and failed_count == 0
+    report = {
+        'status': 'passed' if all_passed else ('empty' if not results else 'failed'),
+        'passed': all_passed,
+        'directory': str(root),
+        **({'tag': tag_filter} if tag_filter else {}),
+        'total': len(results),
+        'passedCount': passed_count,
+        'failedCount': failed_count,
+        'skippedCount': skipped,
+        'results': results,
+    }
+    if not results:
+        report['error'] = f'No matching *.scenario.json files found under {root}.'
+    return _save_scenario_report(report, result_file)
 
 
 # ============================================================
@@ -2296,28 +4048,165 @@ def main():
                         help='List all skill names grouped by category (the brief directory)')
     parser.add_argument('--search', type=str, default=None, metavar='QUERY',
                         help='Search skills by keyword against the cached summary, e.g. --search "gradient scriptableobject"')
+    parser.add_argument('--signatures', nargs='+', metavar='NAME[:ACTION]',
+                        help='Read exact v2 signatures for multiple names or resource:action selectors')
+    parser.add_argument('--full-signatures', action='store_true',
+                        help='With --signatures: print the original scoped schema responses')
+    parser.add_argument('--no-notes', action='store_true',
+                        help='With --signatures: use one named v2 schema query without descriptions or tags on supported Editors')
     parser.add_argument('--list-instances', action='store_true', help='List active Unity instances')
     parser.add_argument('--meta', action='store_true', help='Print the GET /skills/meta session-constants payload')
     parser.add_argument('--batch', type=str, default=None, metavar='STEPS_JSON_FILE',
                         help='Execute a batch from a JSON file ({"steps":[...],"continueOnError":false}) via POST /skills/batch')
+    parser.add_argument('--scenario', metavar='JSON_FILE',
+                        help='Preview and verify one play_scenario run from a JSON object with a steps array')
+    parser.add_argument('--scenario-dir', metavar='DIR',
+                        help='Discover and run all *.scenario.json regression scenarios under a directory')
+    parser.add_argument('--tag', type=str, default=None, metavar='TAG',
+                        help='With --scenario-dir, run only scenarios carrying this tag')
+    parser.add_argument('--init-scenario', metavar='JSON_FILE',
+                        help='Write a starter reusable *.scenario.json template to JSON_FILE')
+    parser.add_argument('--doctor', action='store_true',
+                        help='Inspect workspace Unity projects, UPM package status, git, live Editors, and IDE skill installs')
+    parser.add_argument('--bootstrap', action='store_true',
+                        help='Preview (default) or apply (--apply) UPM package setup in Packages/manifest.json with one-shot auto-start')
+    parser.add_argument('--scout-project', action='store_true',
+                        help='Scan Unity project stack/asmdefs/layout; add --write-skill to generate a project-conventions SKILL.md')
+    parser.add_argument('--project', type=str, default=None, metavar='DIR',
+                        help='Workspace or Unity project root for --doctor, --bootstrap, or --scout-project')
+    parser.add_argument('--beta', action='store_true',
+                        help='Upstream only: Workbench has no beta channel, so --bootstrap rejects it')
+    parser.add_argument('--ref', type=str, default=None, metavar='GIT_REF',
+                        help='With --bootstrap: main (default) or a full commit hash of the Workbench repository')
+    parser.add_argument('--apply', action='store_true',
+                        help='With --bootstrap: write Packages/manifest.json and Library/UnitySkills/bootstrap_autostart.json after user consent')
+    parser.add_argument('--wait-seconds', type=float, default=120.0, metavar='SECONDS',
+                        help='With --bootstrap --apply: seconds to poll for /health after writing (0 skips polling)')
+    parser.add_argument('--write-skill', action='store_true',
+                        help='With --scout-project: generate .agents/skills/<name>/SKILL.md')
+    parser.add_argument('--skill-name', type=str, default=None, metavar='NAME',
+                        help='With --scout-project --write-skill: custom lowercase-hyphen skill name')
+    parser.add_argument('--output-dir', type=str, default=None, metavar='DIR',
+                        help='With --scout-project --write-skill: override target directory for SKILL.md')
+    parser.add_argument('--force', action='store_true',
+                        help='Overwrite existing files for --write-skill or --init-scenario')
+    parser.add_argument('--result-file', metavar='JSON_FILE',
+                        help='Save a skill or batch response, or scenario evidence, and print a compact summary')
+    parser.add_argument('--job-timeout', type=float, metavar='SECONDS',
+                        help=f'With --scenario or --scenario-dir, bound job polling time (default {DEFAULT_SCENARIO_JOB_TIMEOUT:g} seconds)')
     parser.add_argument('--batch-mode', type=str, default=None, choices=['dryRun', 'transactional'],
                         help='With --batch: query-string mode override (dryRun validates without executing; transactional is all-or-nothing)')
+    parser.add_argument('--batch-wire', choices=['v1', 'v2'], default=None,
+                        help='With --batch: explicitly select the response wire format (default: server v1)')
+    parser.add_argument('--batch-summary', action='store_true',
+                        help='With --batch: request the compact response projection (?summary=1)')
     parser.add_argument('--diff', action='store_true', help='With --batch: request ?diff=1 (net sceneDiff on a successful response)')
     parser.add_argument('--dry-run-token', type=str, default=None, metavar='TOKEN',
                         help='Send ?dryRunToken=TOKEN (from a dryRun or a DRYRUN_REQUIRED response of the same arguments) with the skill call or --batch')
     parser.add_argument('--params-file', type=str, default=None, metavar='JSON_FILE',
                         help='Read the skill parameters from a UTF-8 JSON object file (with or without BOM); key=value arguments override its keys')
     parser.add_argument('--port', type=int, default=None, help='Connect to specific port')
+    parser.add_argument('--url', help='Connect to a specific server URL')
+    parser.add_argument('--expect-instance', metavar='INSTANCE_ID',
+                        help='Pin requests to the exact Editor instance ID')
     parser.add_argument('--version', type=str, default=None, dest='unity_version',
                         help='Connect to Unity instance by version (e.g. "6", "2022", "2022.3")')
     parser.add_argument('skill_name', nargs='?', help='Skill name to execute')
     parser.add_argument('params', nargs='*', help='Skill parameters as key=value pairs')
 
     args = parser.parse_args()
+    if args.full_signatures and not args.signatures:
+        parser.error('--full-signatures requires --signatures')
+    if args.no_notes and not args.signatures:
+        parser.error('--no-notes requires --signatures')
 
-    if args.port or args.unity_version:
+    if args.doctor:
+        print(json.dumps(doctor(args.project), ensure_ascii=False, indent=2))
+        return
+
+    if args.bootstrap:
+        res = bootstrap_project(
+            args.project,
+            channel='beta' if args.beta else 'stable',
+            git_ref=args.ref,
+            apply=args.apply,
+            wait_seconds=args.wait_seconds,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if res.get('status') == 'error':
+            sys.exit(1)
+        return
+
+    if args.scout_project:
+        if args.write_skill:
+            res = write_project_conventions_skill(
+                args.project,
+                skill_name=args.skill_name,
+                output_dir=args.output_dir,
+                force=args.force,
+            )
+        else:
+            res = scout_project(args.project)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if res.get('status') not in ('ok',):
+            sys.exit(1)
+        return
+
+    if args.init_scenario is not None:
+        res = create_scenario_template(args.init_scenario, force=args.force)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res.get('written'):
+            sys.exit(1)
+        return
+
+    if args.scenario is not None:
+        if (args.skill_name or args.signatures or args.search is not None or args.list or args.list_instances
+                or args.meta or args.batch is not None or args.params_file or args.dry_run_token
+                or args.scenario_dir is not None):
+            parser.error('--scenario runs as a standalone command')
+        _run_scenario_cli(args)
+        return
+
+    if args.scenario_dir is not None:
+        if (args.skill_name or args.signatures or args.search is not None or args.list or args.list_instances
+                or args.meta or args.batch is not None or args.params_file or args.dry_run_token):
+            parser.error('--scenario-dir runs as a standalone command')
+        try:
+            client = connect(port=args.port, url=args.url, version=args.unity_version,
+                             expect_instance=args.expect_instance)
+        except ValueError as exc:
+            print(json.dumps({'status': 'error', 'passed': False, 'error': str(exc)}, ensure_ascii=False))
+            sys.exit(1)
+        job_timeout = DEFAULT_SCENARIO_JOB_TIMEOUT if args.job_timeout is None else args.job_timeout
+        report = run_scenario_suite(args.scenario_dir, tag=args.tag, job_timeout=job_timeout,
+                                    result_file=args.result_file, client=client)
+        print(json.dumps(report, ensure_ascii=False, separators=(',', ':')))
+        if not report.get('passed') or 'resultFileError' in report:
+            sys.exit(1)
+        return
+
+    if args.job_timeout is not None:
+        parser.error('--job-timeout requires --scenario or --scenario-dir')
+    if args.result_file is not None and (args.signatures or args.search is not None or args.list
+                                         or args.list_instances or args.meta or not (args.batch or args.skill_name)):
+        parser.error('--result-file requires a skill call, --batch, --scenario or --scenario-dir')
+
+    if args.port or args.unity_version or args.url or args.expect_instance is not None:
         global _default_client
-        _default_client = UnitySkills(port=args.port, version=args.unity_version)
+        try:
+            _default_client = connect(port=args.port, version=args.unity_version, url=args.url,
+                                      expect_instance=args.expect_instance)
+        except ValueError as exc:
+            print(json.dumps({'status': 'error', 'error': str(exc)}, ensure_ascii=False))
+            sys.exit(1)
+
+    if args.signatures:
+        options = {"notes": False} if args.no_notes else {}
+        result = get_skill_signatures(args.signatures, full=args.full_signatures, **options)
+        print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
+        if result['status'] != 'success':
+            sys.exit(1)
+        return
 
     if args.search is not None:
         results = search_skills(args.search)
@@ -2347,8 +4236,9 @@ def main():
         steps = batch_body.get('steps', [])
         continue_on_error = batch_body.get('continueOnError')
         result = execute_batch(steps, continue_on_error=continue_on_error, diff=args.diff, mode=args.batch_mode,
-                               dry_run_token=args.dry_run_token)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+                               dry_run_token=args.dry_run_token, wire=args.batch_wire,
+                               summary=args.batch_summary)
+        _print_cli_result(result, args.result_file)
         return
 
     if not args.skill_name:
@@ -2381,9 +4271,10 @@ def main():
             key, value = arg.split('=', 1)
             params[key] = _parse_cli_value(value)
 
+    if args.result_file is not None:
+        params['_raw_response'] = True
     result = call_skill(args.skill_name, dry_run_token=args.dry_run_token, **params)
-
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    _print_cli_result(result, args.result_file)
 
 if __name__ == '__main__':
     main()

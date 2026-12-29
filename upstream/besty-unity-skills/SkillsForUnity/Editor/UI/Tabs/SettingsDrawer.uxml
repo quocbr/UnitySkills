@@ -162,6 +162,12 @@
                     </ui:VisualElement>
                     <ui:Label name="keepalive-hint" class="setting-hint"
                               style="margin-left: 0;" />
+
+                    <ui:Toggle name="background-keepalive-toggle" class="setting-toggle" style="margin-top: 6px;" />
+                    <ui:Label name="background-keepalive-hint" class="setting-hint" style="margin-left: 18px;" />
+
+                    <ui:Toggle name="external-script-watcher-toggle" class="setting-toggle" style="margin-top: 6px;" />
+                    <ui:Label name="external-script-watcher-hint" class="setting-hint" style="margin-left: 18px;" />
                 </ui:VisualElement>
 
                 <!-- Runtime group -->
@@ -193,6 +199,12 @@
                         <ui:Toggle name="telemetry-toggle" class="setting-toggle" />
                     </ui:VisualElement>
                     <ui:Label name="telemetry-hint" class="setting-hint" />
+
+                    <ui:VisualElement name="testables-row" class="setting-row" style="flex-direction: row; align-items: center; justify-content: space-between;">
+                        <ui:Label name="testables-label" class="setting-row__label" />
+                        <ui:Toggle name="testables-toggle" class="setting-toggle" />
+                    </ui:VisualElement>
+                    <ui:Label name="testables-hint" class="setting-hint" />
 
                 </ui:VisualElement>
 

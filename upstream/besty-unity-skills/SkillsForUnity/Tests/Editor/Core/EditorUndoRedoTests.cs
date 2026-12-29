@@ -13,7 +13,7 @@ namespace UnitySkills.Tests.Core
         [SetUp]
         public void SetUp()
         {
-            // gameobject_create is withdrawn under the Guide / NoSceneAuthoring profiles, and the
+            // gameobject:create is withdrawn under the Guide / NoSceneAuthoring profiles, and the
             // profile pref is global to the machine. Pin Full so the probe exercises undo/redo
             // rather than the surface gate; restore afterward.
             _savedProfile = SkillsSurfaceProfile.Current;
@@ -31,15 +31,15 @@ namespace UnitySkills.Tests.Core
         [Test]
         public void EditorUndoRedo_RestoresLatestSkillMutation()
         {
-            var create = Execute("gameobject_create", @"{""name"":""UndoProbe"",""primitiveType"":""Cube""}");
+            var create = Execute("gameobject", @"{""action"":""create"",""name"":""UndoProbe"",""primitiveType"":""Cube""}");
             Assert.That(create["status"]?.ToString(), Is.EqualTo("success"));
             Assert.That(GameObject.Find("UndoProbe"), Is.Not.Null);
 
-            var undo = Execute("editor_undo", "{}");
+            var undo = Execute("editor", "{\"action\":\"undo\"}");
             Assert.That(undo["status"]?.ToString(), Is.EqualTo("success"));
             Assert.That(GameObject.Find("UndoProbe"), Is.Null);
 
-            var redo = Execute("editor_redo", "{}");
+            var redo = Execute("editor", "{\"action\":\"redo\"}");
             Assert.That(redo["status"]?.ToString(), Is.EqualTo("success"));
             Assert.That(GameObject.Find("UndoProbe"), Is.Not.Null);
         }

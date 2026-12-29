@@ -1,15 +1,16 @@
 # Diagnostics & maintenance — unity-cli command reference
 
-Part of the **`unity-cli`** skill. See that skill's `SKILL.md` for CLI install, global flags,
+Relative links in this file resolve to the skill directory's `references/` folder.
+
+Part of the **`unity-cli`** skill. See the main skill page for CLI install, global flags,
 environment variables, exit codes, and common workflows. All global flags (`--format json`,
 `--non-interactive`, `--yes`, `--proxy`, …) apply to every command below.
-
-Relative links in this file resolve to the skill directory's `references/` folder, so `../SKILL.md` is the skill's main page.
 
 ### Contents
 
 - Logs — application logs
 - Logs --console: the running Editor's console
+- Preflight — start-of-work state in one call
 - Doctor — system diagnostics
 - CI init — scaffold a working CI workflow
 - Doctor --ci — preflight before a long pipeline step
@@ -95,6 +96,59 @@ reports no console session), and the command says to update it with `unity pipel
 
 ---
 
+### Preflight — start-of-work state in one call
+
+<!-- unity-example: skip (Rust-only) -->
+```bash
+unity preflight --format json
+```
+
+`unity preflight` answers what a session needs to know before it starts work on a project: who is signed in, which organizations the account can use, whether a license is active, which Editors are installed, and whether each Editor's Software Terms are accepted. Run it once at the start instead of the five status commands. It changes no account or project state. Like `unity license status`, it can start the licensing client.
+
+It runs five commands at once and reports each one as a section of `data`:
+
+| Section | Command |
+|---|---|
+| `auth` | `unity auth status` |
+| `organizations` | `unity cloud orgs` |
+| `license` | `unity license status` |
+| `editors` | `unity editors --installed` |
+| `terms` | `unity terms status` |
+
+Each section is that command's own `success`, `data` and `errors`, unchanged, so read a section exactly as you would read the command's own json output.
+
+```jsonc
+{
+  "success": true,
+  "command": "preflight",
+  "data": {
+    "auth": { "success": false, "data": { "loggedIn": false /* … */ }, "errors": [{ "code": "NOT_SIGNED_IN", "message": "…" }] },
+    "organizations": { "success": false, "data": null, "errors": [{ "code": "NOT_SIGNED_IN", "message": "…" }] },
+    "license": { "success": true, "data": { "active": true /* … */ }, "errors": [] },
+    "editors": { "success": true, "data": { "items": [ /* … */ ] }, "errors": [] },
+    "terms": { "success": true, "data": { "items": [ /* … */ ] }, "errors": [] }
+  },
+  "errors": [],
+  "warnings": []
+}
+```
+
+**The exit code says whether the sections could be read, not what they answer.** Signed out (`NOT_SIGNED_IN`, `SESSION_EXPIRED`), no license (`LICENSE_NOT_ACTIVE`) and a service account, which lists no organizations (`CLOUD_ORG_REQUIRES_OAUTH` on `organizations`), are answers: the section has `success: false` with that code, and the run still exits `0` with the envelope's own `success: true`. Branch on each section's `success` and `errors[0].code`.
+
+| Exit | Meaning |
+|---|---|
+| `0` | Every section was read. |
+| `19` | Some sections could not be read (`PREFLIGHT_PARTIAL`). The envelope's error names them, and the others are complete. Safe to retry. |
+| `6` | No section could be read (`PREFLIGHT_FAILED`). |
+
+An unread section says why in its own `errors`: its command's error (a network failure on `organizations` when offline), `PREFLIGHT_SECTION_TIMED_OUT` when the command did not answer within 60 seconds, or `PREFLIGHT_SECTION_NO_REPORT` when it could not start or printed no report.
+
+When a `unity projects create` without `--editor-version` would use an Editor older than the newest official release, the envelope carries the `ENGINE_UPDATE_AVAILABLE` notification (`data.engineVersion`, `data.latestVersion`, `data.resolvedFrom`), as create's own run does, so the user can choose before the create. Tell the user, and run its `remediation.command` only with their approval. With no notice, a create uses the `default: true` row of `editors`, else the newest installed version, else, with none installed, the latest release.
+
+`--format human` and `tsv` print one row per section (`section`, `command`, `read`, `result`, where `result` is `ok` or the section's first error code). Use `--format json` for the sections themselves.
+
+---
+
 ### Doctor — system diagnostics
 
 ```bash
@@ -105,7 +159,7 @@ unity doctor --format json
 unity doctor --tail 50
 ```
 
-`unity doctor` reports real session state (matching `unity auth status`) and surfaces the resolved proxy URL, its source, and auth source. It carries an **Accelerator** section alongside the Proxy one, reporting the resolved endpoint and its source and — when a project is in scope — that project's cache-server mode and pinned endpoint. Three states, mirroring Proxy: a table, a plain `No Unity Accelerator configured.` (the common case, not a fault), or `Accelerator state unknown` when the configuration could not be read. Nothing there is a *check*: whether the endpoint answers is `doctor --ci`'s question, because the default collector is synchronous and cannot make a network call. It also runs environment health checks and reports pass/warn per check (in every output format): whether the `unity` binary's directory is actually on `PATH` (the top post-install pitfall on Windows, where a new terminal is needed), whether multiple `unity` binaries shadow each other on `PATH`, whether Windows long-path support is enabled, and whether a git credential helper is configured (`git-credential-helper`: advisory for the git-token flows in `projects clone`/`create`/`link vcs`; the row is omitted on machines without git).
+`unity doctor` reports real session state (matching `unity auth status`, without the signed-in user's name and email, which `--json` leaves out too) and surfaces the resolved proxy URL, its source, and auth source. It carries an **Accelerator** section alongside the Proxy one, reporting the resolved endpoint and its source and — when a project is in scope — that project's cache-server mode and pinned endpoint. Three states, mirroring Proxy: a table, a plain `No Unity Accelerator configured.` (the common case, not a fault), or `Accelerator state unknown` when the configuration could not be read. Nothing there is a *check*: whether the Accelerator endpoint answers is `doctor --ci`'s question, because the default report makes no Accelerator call. It also runs environment health checks and reports pass/warn per check (in every output format): whether the `unity` binary's directory is actually on `PATH` (the top post-install pitfall on Windows, where a new terminal is needed), whether multiple `unity` binaries shadow each other on `PATH`, whether Windows long-path support is enabled, and whether a git credential helper is configured (`git-credential-helper`: advisory for the git-token flows in `projects clone`/`create`/`link vcs`; the row is omitted on machines without git). When a proxy is configured, the default report also sends one request to Unity services through it (`proxy-connectivity`) and fails with the reason: connection refused, authentication required (407), blocked (403), an untrusted TLS certificate from an intercepting proxy, or a timeout. With no proxy the row is omitted; `doctor --ci` marks it `info` because its own `network` check already goes through the proxy.
 
 A **"Third-party components"** section lists every open-source runtime dependency the binary bundles — the .NET runtime plus each direct NuGet package — with its version and SPDX license identifier, and points at `https://spdx.org/licenses/` for the full texts (not embedded, to keep the binary small). It's generated from the CLI's own build configuration, so it can never drift from what actually shipped, and it's informational only — never a pass/fail check.
 
@@ -133,13 +187,22 @@ unity ci init --dry-run
 unity ci init --project-path ./MyProject --overwrite
 ```
 
+Piped or redirected with no `--format`, `--dry-run` prints tsv: a `line` header, then one row per line of the workflow. To save the bare YAML to a file, pass `--format human` (`unity ci init --dry-run --format human > workflow.yml`).
+
 The generated workflow installs the CLI, restores the editor download cache and the project's `Library/` folder, installs the editor version from `ProjectSettings/ProjectVersion.txt`, activates a license, runs `unity doctor --ci` as a preflight, runs the tests with a JUnit report, builds, uploads the report and the build, and returns the license seat in a teardown step that runs even when the job failed or was cancelled.
 
 What it derives from the project: the editor version (rejected unless it parses as a real Unity version, since it is interpolated into an install command on the runner), and the editor module the build target needs where that is unambiguous — `Android`, `iOS`, `tvOS`, `WebGL`, `WindowsStoreApps`, `VisionOS`, `Lumin`. The standalone desktop targets get no module, because each has il2cpp / mono / server variants and picking one from the target alone would be a guess; asking for `StandaloneOSX` or `StandaloneWindows64` warns that the install step needs a `--module` you choose.
 
 Secrets are referenced by name only. The command never reads a credential and the generated file never contains one — it expects `UNITY_SERVICE_ACCOUNT_ID`, `UNITY_SERVICE_ACCOUNT_SECRET`, and `UNITY_LICENSE_SERIAL` to exist as repository secrets, and reports which ones to add after it writes.
 
-Two things about licensing that the workflow states in comments, because they surprise people: service-account auth covers Unity *services*, not the editor licence, and `unity license activate --personal` is rejected outright for a service account. The generated step therefore activates from a serial (a bare `unity license activate` with `UNITY_LICENSE_SERIAL` in the step environment, so the serial never reaches argv), and ships the floating-server and offline-`.ulf` alternatives as commented blocks beside it.
+Two things about licensing that the workflow states in comments, because they surprise people: service-account auth covers Unity *services*, not the editor licence, and `unity license activate --personal` is rejected outright for a service account. The generated step therefore activates from a serial (a bare `unity license activate` with `UNITY_LICENSE_SERIAL` in the step environment, so the serial never reaches argv), and ships the offline-`.ulf` alternative as a commented block beside it. The GitHub Actions workflow also takes a floating license server: set the repository variable `UNITY_LICENSE_SERVER` to the server URL and it runs `unity license server set` (through `sudo` unless the job already runs as root) and skips the serial activate and return steps. For a server that requires client authentication, add the `UNITY_LICENSING_SERVER_API_KEY` secret, which the steps that start the editor pass on. The runner must reach the server, which usually means a self-hosted runner.
+
+**Running in Unity's container image: `--container`.** GitHub Actions only. Every job runs inside Unity's official `unity/editor-base` image (pinned to a version tag, never `latest`) on a self-hosted Linux x64 runner, and installs the Headless Editor there (`unity install <version> --headless`, then `unity terms accept <version> --yes`). Only a floating license server works in a container, so the workflow has no serial steps and needs the repository variable `UNITY_LICENSE_SERVER`; every job fails in its first step when it is empty. The Editor leases a seat when it starts and returns it when it exits, and the server reclaims the seat 15 minutes after a container dies. `UNITY_LICENSING_SERVER_API_KEY` is passed on as on the host workflow. Exit 2 with `--provider gitlab` (`CI_INIT_CONTAINER_PROVIDER`), a project older than Unity 6000.7 (`CI_INIT_CONTAINER_EDITOR_VERSION`), or any target but `StandaloneLinux64` (`CI_INIT_CONTAINER_TARGET`): the Build step passes only `--target`, which `unity build` takes without a profile or method only for desktop targets, and the image is Linux only. With `--container` there is no target picker. `--format json` reports `data.container`. Each job skips fork pull requests that leave the workflow unchanged, which is no security boundary since a fork can edit the workflow: GitHub advises self-hosted runners only for private repositories, or requiring approval for fork pull request workflows.
+
+```bash
+unity ci init --container
+unity ci init --container --shards 4
+```
 
 The project rides `--project-path`, like `list`, `status`, `mcp configure`, `pipeline install` and `collaboration` — not a positional operand as on `build` / `test` / `cache key`. It takes a path, not a registry project name, and defaults to the current directory, so the common case is a bare `unity ci init` from the project root.
 
@@ -199,7 +262,7 @@ unity doctor --ci --skip-license
 
 Every check carries a machine-readable `code` (`LICENSE_NONE`, `EDITOR_NOT_INSTALLED`, `DISK_SPACE_LOW`, `NETWORK_UNREACHABLE`, …) plus a remediation `hint`. In `--format json` the per-check results stay in `data` even on failure, with one coded entry per failure in `errors`. Output is redacted and carries no tokens and no absolute user paths, so it is safe to paste into a public CI log.
 
-`--ci` is always explicit — it is never inferred from `CI=true`, because a report that silently changed shape and exit code on a runner would be a trap. Note that the CLI already defaults to `--format tsv` whenever stdout is redirected, which in CI it usually is; that output leads with a `verdict` row.
+`--ci` is always explicit — it is never inferred from `CI=true`, because a report that silently changed shape and exit code on a runner would be a trap. Note that the CLI already defaults to `--format tsv` whenever stdout is redirected, which in CI it usually is; that output is a `key<TAB>value` header, then one row per `--format json` field under its key path: `verdict`, then `checks.0.id`, `checks.0.status`, `checks.0.code`, `checks.0.message` and so on. A script that read `verdict<TAB>...` or `check.<id>` rows reads those keys now; `--no-header` drops the header row.
 
 ---
 
@@ -224,7 +287,7 @@ unity diagnose proxy
 unity diagnose proxy --json
 ```
 
-Reports the resolved proxy and where it came from, PAC configuration, CA bundle, and credential-store and Kerberos checks — redacted so it's safe to paste into a support ticket. A copy is also written to the logs directory. For per-request proxy logging over the course of a repro, use the global `--log-proxy` flag (or `UNITY_LOG_PROXY=1`), which writes one redacted entry per outbound request to `proxy-request.json`.
+Reports the resolved proxy and where it came from, PAC configuration, CA bundle, and credential-store and Kerberos checks — redacted so it's safe to paste into a support ticket. A copy is also written to the logs directory. For per-request proxy logging over the course of a repro, use the global `--log-proxy` flag (or `UNITY_LOG_PROXY=1`), which writes one redacted entry per outbound request to `proxy-request.json`. Each entry's `route` names the way that request went: `proxy` (with the proxy in `resolvedProxy`), or direct and why (`direct-no-proxy`, `direct-loopback`, `direct-disabled`, `direct-fallback`, `direct-none`). An entry for a request that failed through a proxy also carries `proxyStatus` when the proxy answered the tunnel request with a status (such as `407` or `403`).
 
 ---
 
@@ -273,7 +336,7 @@ unity version --format json
 unity --format json --version
 ```
 
-`unity version` reports the CLI version, release channel (`stable`, `beta`, …), commit, platform, architecture, and runtime — the same version fact `env` and `doctor` carry, as one parseable object. It honors `--format` (`human`, `json`, `tsv`, `ndjson`); human output is the bare version string.
+`unity version` reports the CLI version, release channel (`stable`, `beta`, …), commit, platform, architecture, and runtime — the same version fact `env` and `doctor` carry, as one parseable object. It honors `--format` (`human`, `json`, `tsv`, `ndjson`); human output is the bare version string, and `tsv` is a `key<TAB>value` table with one row per field.
 
 A bare `unity --version` still prints only the version string, so scripts that parse it are unaffected. The `--version` flag switches to the structured object only when an explicit machine format is given *before* it (`unity --json --version`, `unity --format json --version`, or `UNITY_FORMAT=json unity --version`) — the flag terminates parsing, so a trailing format after `--version` is not seen. For order-independent machine output, prefer the `unity version` subcommand.
 
@@ -306,13 +369,13 @@ unity cache key --target Android
 unity cache key ./MyProject
 ```
 
-Whenever stdout is not an interactive terminal — a pipe, a redirect, or any CI runner — the key is the only thing written to it, so it drops straight into a shell substitution or a workflow expression. (On an interactive colour terminal the CLI's usual one-line banner still prints above it, as it does for every command; `--quiet` suppresses that.)
+Whenever stdout is not an interactive terminal — a pipe, a redirect, or any CI runner — the format defaults to `tsv`, a `key<TAB>value` table of the same members `--json` carries (the `key` row holds the hash). To get the bare key for a shell substitution or a workflow expression, pass `--format human`: it prints the key and nothing else. (On an interactive colour terminal the CLI's usual one-line banner still prints above it, as it does for every command; `--quiet` suppresses that.)
 
 Pass the project path if the workflow's working directory isn't the project:
 
 ```yaml
 - id: cachekey
-  run: echo "key=$(unity cache key MyProject --target Android)" >> "$GITHUB_OUTPUT"
+  run: echo "key=$(unity cache key MyProject --target Android --format human)" >> "$GITHUB_OUTPUT"
 - uses: actions/cache@v4
   with:
     path: MyProject/Library
@@ -366,9 +429,10 @@ Separately again, every run (CI, an agent, a machine `--format` included) sends 
 
 - explicitly turning analytics off (`unity analytics opt-out`, an opt-out answered at an older CLI's prompt, or turning it off in the Hub while signed in to the Hub; a Hub opt-out made while signed out is not visible to the CLI and does not stop it);
 - `DO_NOT_TRACK` set to any value but empty, `0` or `false` ([consoledonottrack.com](https://consoledonottrack.com));
+- `UGS_CLI_TELEMETRY_DISABLED` set to any value but empty, `0` or `false`, the same switch under the UGS CLI's name;
 - `UNITY_NO_CLI_INVOKED_TELEMETRY` set to any value.
 
-`DO_NOT_TRACK` also stops the upload of opt-in usage data, even when you opted in. Usage data never holds a command for long: on a slow or unreachable network the CLI gives up on it after half a second. `unity analytics status` says what is collected, links the privacy policy, and reports whether the ping is on and why it is off. None of these settings stop the licensing records `unity license activate` files.
+`DO_NOT_TRACK` or `UGS_CLI_TELEMETRY_DISABLED` also stops the upload of opt-in usage data, even when you opted in. Usage data never holds a command for long: on a slow or unreachable network the CLI gives up on it after half a second. `unity analytics status` says what is collected, links the privacy policy, and reports whether the ping is on and why it is off. None of these settings stop the licensing records `unity license activate` files.
 
 ---
 
@@ -519,10 +583,11 @@ listed as the nearest hosted version below it, or the oldest hosted one if there
 is none, with a one-line notice on stderr.
 
 Each entry has a `path` under the section (`unityengine/gameobject/activeself`)
-and its absolute `url`. The pages come from the site's sitemaps, which carry no
+and its absolute HTML `url`. In json and ndjson each entry also has `markdownUrl`, the page's Markdown
+variant (`.md`, served as `text/markdown`), which costs far fewer tokens to fetch. The pages come from the site's sitemaps, which carry no
 titles. The json envelope's `data` is `{version, requestedVersion, section,
 entries}`: `version` is the one listed, `requestedVersion` the one asked for
-(null when none was). TSV and the human table show the path and URL.
+(null when none was). TSV and the human table show the path and the HTML URL only.
 
 The index is downloaded once a day, then read from a local cache. No
 connection is `NETWORK_UNREACHABLE` (exit 7); a server error is
@@ -600,6 +665,10 @@ unity completion fish
 unity completion powershell
 ```
 
+After `unity command` (and its aliases `cmd` and `request`), Tab offers the connected Editor's commands, then a group's commands, then the chosen command's parameters not yet typed. The shell asks the CLI at Tab time, for the Editor of the project in the working directory or `UNITY_PROJECT_PATH`, and waits at most 1 second. With no Editor, or a slow one, Tab offers nothing there. Nothing is cached. Scripts generated before this need regenerating to get it.
+
+With `--json` or `--format ndjson`, the script comes inside the standard envelope: `data.shell` names the shell and `data.script` holds the script text. Every other format prints the script itself.
+
 ---
 
 ### Bug — report a bug
@@ -626,13 +695,15 @@ Prompts for title, description, email, reproducibility level, and which area the
 
 The report can also be supplied entirely through flags — `--title`, `--description`, `--steps` (repeatable, one line per value), `--reproducibility <first-time|sometimes|always>`, and `--email` (defaults to your Unity account email when signed in; otherwise required). On a terminal, any flags you pass skip their prompts and the remaining fields still ask; a non-interactive run submits without prompting. A non-interactive run with missing or invalid fields fails fast with a usage error (exit 2) listing the exact flags to add.
 
-Use `--area <cli|pipeline-package|editor|licensing|ugs|plastic|ai|transform|not-sure>` to say which part of Unity the issue is in: the CLI itself, the connection to the Editor or the Pipeline package (`com.unity.pipeline`), the Editor or your project, licensing and signing in, or one of the plugins (`ugs`, `plastic`, `ai`, `transform`). Pass it whenever you know, because a failure that surfaces in CLI output is otherwise easy to misroute as a CLI bug when the Editor or the Pipeline package is at fault. It's optional and never blocks a report: pass `not-sure` when you don't know, or leave it out. On a terminal without `--area`, the reporter asks, with "Not sure" preselected; a non-interactive run without it submits with no area, the same report it sent before the flag existed. An unknown value is a usage error (exit 2). The answer is sent with the report as an `Issue area:` line in the report text, which is what triage sees. On a terminal, a plugin is offered as an area only while it is installed. A plugin area names the plugin and its installed version, and attaches the newest `.log` and `.txt` files from the log directories the plugin registry lists for it, redacted and size-capped like the other logs. Every report also lists the plugins installed on the machine, with their versions, as an `Installed plugins:` line.
+Use `--area <cli|pipeline-package|editor|licensing|ugs|plastic|ai|transform|assetlibrary|cloud|liveview|cloud-build|not-sure>` to say which part of Unity the issue is in: the CLI itself, the connection to the Editor or the Pipeline package (`com.unity.pipeline`), the Editor or your project, licensing and signing in, one of the plugins (`ugs`, `plastic`, `ai`, `transform`, `assetlibrary`, `cloud`, `liveview`), or Unity Build Automation cloud builds (`cloud-build`). Pass it whenever you know, because a failure that surfaces in CLI output is otherwise easy to misroute as a CLI bug when the Editor or the Pipeline package is at fault. It's optional and never blocks a report: pass `not-sure` when you don't know, or leave it out. On a terminal without `--area`, the reporter asks, with "Not sure" preselected; a non-interactive run without it submits with no area, the same report it sent before the flag existed. An unknown value is a usage error (exit 2). The answer is sent with the report as an `Issue area:` line in the report text, which is what triage sees. On a terminal, a plugin is offered as an area only while it is installed. A plugin area names the plugin and its installed version, and attaches the newest `.log` and `.txt` files from the log directories the plugin registry lists for it, redacted and size-capped like the other logs. Every report also lists the plugins installed on the machine, with their versions, as an `Installed plugins:` line.
 
 Use `--attachments <paths...>` (repeatable) to attach extra files — for example a crash log or a zipped copy of a subset of assets. Each path must be an existing, readable file; a folder is rejected (zip it yourself first), and a missing or unreadable path fails fast with a usage error (exit 2) naming the offending path.
 
 Use `--share-project <path>` (use `.` for the current directory) to attach a copy of the Unity project the bug is about — the same stripped-project packaging the Editor's bug reporter uses. It sends the source folders plus a slimmed `Library`, excluding the regenerable caches and build output (`Library` caches, `Temp`, `Build`, `Logs`, VCS/IDE metadata, `MemoryCaptures`, `CrashReports`), so you don't have to zip the project yourself. A path that isn't a Unity project fails fast with exit 2. The archive is streamed from disk during upload, so there's no size limit — even a multi-gigabyte project copy uploads without being buffered in memory.
 
-Interactively, when you don't pass `--attachments` or `--share-project`, the reporter asks whether to attach files and whether to include a project copy. When the area answer is `editor` or `pipeline-package`, the project-copy question first explains why a copy helps with those issues; it still defaults to no, and nothing is shared unless you answer yes. Everything — attachments and the project copy — is bundled into the same archive as the auto-collected logs.
+Interactively, when you don't pass `--attachments` or `--share-project`, the reporter asks whether to attach files and whether to include a project copy. When the area answer is `editor` or `pipeline-package`, the project-copy question first explains why a copy helps with those issues; it still defaults to no, and nothing is shared unless you answer yes. Everything — attachments and the project copy — is bundled into the same archive as the auto-collected logs. The project copy goes in as one nested `project.zip`, so the filed issue gets a single project attachment.
+
+When a report can't be sent, `unity bug` says why. A refused or unreachable proxy, or an unreachable endpoint, is a network error (exit `7`) naming the proxy and the host. A proxy that needs credentials says so, a rejection such as HTTP `413` shows its status, and a connection that drops mid-upload says the upload was interrupted.
 
 #### `unity bug mcp`: check for known issues before filing
 

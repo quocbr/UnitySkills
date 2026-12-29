@@ -8,6 +8,7 @@ import http.server
 import json
 import threading
 import urllib.parse
+import zlib
 
 HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
                "te", "trailer", "transfer-encoding", "upgrade"}
@@ -67,17 +68,99 @@ class ResponseMetadata:
 
 
 class _BodyMetadata:
-    def __init__(self, content_type, metadata):
-        self.sse = "text/event-stream" in content_type.lower()
+    _SSE_PREFIXES = (b"event:", b"data:", b"id:", b"retry:", b":")
+
+    def __init__(self, content_type, metadata, content_encoding=""):
+        self.sse = "text/event-stream" in (content_type or "").lower()
+        self._sniff_sse = not self.sse
         self.metadata = metadata
         self.buffer = bytearray()
         self.data = []
         self.oversized = False
+        self._encoding = (content_encoding or "").strip().lower()
+        self._decompressor = None
+        self._deflate_fallback_pending = False
+        self._deflate_probe = bytearray()
+        if self._encoding in ("", "identity"):
+            pass
+        elif self._encoding in ("gzip", "x-gzip"):
+            self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif self._encoding == "deflate":
+            self._decompressor = zlib.decompressobj(zlib.MAX_WBITS)
+            self._deflate_fallback_pending = True
+        else:
+            # Preserve compressed bytes; lack of parsed evidence remains explicit.
+            self.oversized = True
+            self.metadata.error("compressed response metadata unavailable")
 
     def feed(self, chunk):
-        if self.oversized:
+        if self.oversized or not chunk:
+            return
+        if self._decompressor is None:
+            self._feed_plain(chunk)
+            return
+        try:
+            self._feed_compressed(chunk)
+        except zlib.error:
+            self.oversized = True
+            self.buffer.clear()
+            self.data = []
+            self._deflate_probe.clear()
+            self.metadata.error("compressed response metadata unavailable")
+
+    def _feed_compressed(self, chunk):
+        pending = chunk
+        while pending and not self.oversized:
+            data = self._decompress_first(pending)
+            if data:
+                self._feed_plain(data)
+            while not self.oversized and self._decompressor.unconsumed_tail:
+                data = self._decompressor.decompress(self._decompressor.unconsumed_tail, MAX_METADATA_EVENT + 1)
+                if data:
+                    self._feed_plain(data)
+            if self._encoding in ("gzip", "x-gzip") and self._decompressor.eof and self._decompressor.unused_data:
+                pending = self._decompressor.unused_data
+                self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            else:
+                pending = b""
+
+    def _decompress_first(self, chunk):
+        if not self._deflate_fallback_pending:
+            return self._decompressor.decompress(chunk, MAX_METADATA_EVENT + 1)
+        self._deflate_probe.extend(chunk)
+        if len(self._deflate_probe) < 2:
+            return b""
+        sample = bytes(self._deflate_probe)
+        self._deflate_probe.clear()
+        self._deflate_fallback_pending = False
+        try:
+            return self._decompressor.decompress(sample, MAX_METADATA_EVENT + 1)
+        except zlib.error:
+            self._decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+            return self._decompressor.decompress(sample, MAX_METADATA_EVENT + 1)
+
+    def _maybe_sniff_sse(self):
+        raw = bytes(self.buffer)
+        if raw in (b"\xef", b"\xef\xbb"):
+            return
+        if raw.startswith(b"\xef\xbb\xbf"):
+            raw = raw[3:]
+        head = raw.lstrip(b" \t\r\n")
+        if not head:
+            return
+        if any(head.startswith(prefix) for prefix in self._SSE_PREFIXES):
+            self.sse = True
+            self._sniff_sse = False
+            self.buffer = bytearray(head)
+        elif not any(prefix.startswith(head) for prefix in self._SSE_PREFIXES):
+            self._sniff_sse = False
+
+    def _feed_plain(self, chunk):
+        if self.oversized or not chunk:
             return
         self.buffer.extend(chunk)
+        if self._sniff_sse:
+            self._maybe_sniff_sse()
         if self.sse:
             while b"\n" in self.buffer:
                 line, _, rest = self.buffer.partition(b"\n")
@@ -110,8 +193,33 @@ class _BodyMetadata:
     def finish(self):
         if self.oversized:
             return
+        if self._decompressor is not None:
+            try:
+                if self._deflate_probe:
+                    sample = bytes(self._deflate_probe)
+                    self._deflate_probe.clear()
+                    self._deflate_fallback_pending = False
+                    try:
+                        data = self._decompressor.decompress(sample, MAX_METADATA_EVENT + 1)
+                    except zlib.error:
+                        self._decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                        data = self._decompressor.decompress(sample, MAX_METADATA_EVENT + 1)
+                    if data:
+                        self._feed_plain(data)
+                if not self.oversized:
+                    tail = self._decompressor.flush()
+                    if tail:
+                        self._feed_plain(tail)
+            except zlib.error:
+                self.oversized = True
+                self.buffer.clear()
+                self.data = []
+                self.metadata.error("compressed response metadata unavailable")
+                return
+            if self.oversized:
+                return
         if self.sse:
-            self.feed(b"\n\n")
+            self._feed_plain(b"\n\n")
         else:
             self._decode(self.buffer)
 
@@ -155,9 +263,10 @@ class CodexProxy:
                     connection = connection_class(proxy.upstream.hostname, proxy.upstream.port, timeout=proxy.timeout_s)
                     with proxy._active_lock:
                         proxy._connections.add(connection)
-                    excluded = HOP_HEADERS | {"host", "content-length"}
+                    excluded = HOP_HEADERS | {"host", "content-length", "accept-encoding"}
                     headers = {key: value for key, value in self.headers.items() if key.lower() not in excluded}
                     headers["Host"] = proxy.upstream.netloc
+                    headers["Accept-Encoding"] = "identity"
                     if body:
                         headers["Content-Length"] = str(len(body))
                     connection.request(self.command, self.path, body=body, headers=headers)
@@ -172,11 +281,11 @@ class CodexProxy:
                     self.send_header("Connection", "close")
                     self.end_headers()
                     self.close_connection = True
-                    collector = _BodyMetadata(response.getheader("Content-Type") or "", proxy.records)
-                    if response.getheader("Content-Encoding") not in (None, "identity"):
-                        # Preserve compressed bytes; lack of parsed evidence remains explicit.
-                        collector.oversized = True
-                        proxy.records.error("compressed response metadata unavailable")
+                    collector = _BodyMetadata(
+                        response.getheader("Content-Type") or "",
+                        proxy.records,
+                        response.getheader("Content-Encoding") or "",
+                    )
                     while True:
                         chunk = response.read1(8192)
                         if not chunk:

@@ -83,15 +83,60 @@ namespace UnitySkills.Tests.Core
             var target = Install("legacy");
             File.Delete(ManifestPath(target));
             var legacy = Path.Combine(target, "references", "SKILL_FULL.md");
+            var legacyIndex = Path.Combine(target, "references", "index.md");
             var unknown = Path.Combine(target, "references", "notes.md");
             File.WriteAllText(legacy, "a 2.9 template doc");
+            File.WriteAllText(legacyIndex, "a retired URL index");
             File.WriteAllText(unknown, "not ours");
 
             Reinstall(target);
 
             Assert.That(File.Exists(legacy), Is.False, "A copy made before manifests sheds the known retired names.");
+            Assert.That(File.Exists(legacyIndex), Is.False, "A copy made before manifests sheds the retired URL indexes.");
             Assert.That(File.Exists(unknown), Is.True, "Any other file is the user's.");
             Assert.That(File.Exists(ManifestPath(target)), Is.True, "The reinstall writes a manifest.");
+        }
+
+        [Test]
+        public void Reinstall_WithoutManifest_RemovesRenamedModuleEntries()
+        {
+            var target = Install("renamed");
+            File.Delete(ManifestPath(target));
+            var legacyIndex = Path.Combine(target, "skills", "SKILL.md");
+            var legacyModule = Path.Combine(target, "skills", "gameobject", "SKILL.md");
+            var userModule = Path.Combine(target, "skills", "my-mod", "SKILL.md");
+            Directory.CreateDirectory(Path.GetDirectoryName(legacyModule));
+            Directory.CreateDirectory(Path.GetDirectoryName(userModule));
+            File.WriteAllText(legacyIndex, "a 2.9 module index");
+            File.WriteAllText(legacyModule, "a 2.9 module entry");
+            File.WriteAllText(userModule, "user module");
+
+            Reinstall(target);
+
+            Assert.That(File.Exists(legacyIndex), Is.False, "The pre-rename index must not stay registered beside skills/INDEX.md.");
+            Assert.That(File.Exists(legacyModule), Is.False, "The pre-rename entry must not stay beside skills/gameobject/MODULE.md.");
+            Assert.That(File.Exists(userModule), Is.True, "A user folder without a MODULE.md is the user's.");
+            Assert.That(File.Exists(Path.Combine(target, "SKILL.md")), Is.True, "The root document keeps its name.");
+        }
+
+        [Test]
+        public void Reinstall_WorkbenchCopyWithoutManifest_RemovesOnlyUneditedOldFiles()
+        {
+            Assume.That(SkillInstaller.IsWorkbenchPackage, Is.True);
+            var target = Install("workbench-3.0.0");
+            File.Delete(ManifestPath(target));
+            // One real file of the 3.0.0 template, with the CRLF endings some installs wrote.
+            const string shipped = "### editor_redo\r\nRedo the last undone action.\r\n";
+            var retired = Path.Combine(target, "skills", "editor", "reference", "editor_redo.md");
+            Directory.CreateDirectory(Path.GetDirectoryName(retired));
+            File.WriteAllText(retired, "edited by the user");
+            Reinstall(target);
+            Assert.That(File.Exists(retired), Is.True, "An edited old file is the user's.");
+
+            File.Delete(ManifestPath(target));
+            File.WriteAllText(retired, shipped);
+            Reinstall(target);
+            Assert.That(File.Exists(retired), Is.False, "An unedited old file must not stay beside the new docs.");
         }
 
         [Test]

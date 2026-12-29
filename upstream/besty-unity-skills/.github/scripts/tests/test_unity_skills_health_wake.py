@@ -19,10 +19,6 @@ CLI = os.path.join(REPO, "SkillsForUnity", "unity-skills~", "scripts", "unity_sk
 
 
 def load_cli():
-    try:
-        import requests  # noqa: F401
-    except ImportError:
-        sys.modules["requests"] = types.ModuleType("requests")
     spec = importlib.util.spec_from_file_location("unity_skills_under_test", CLI)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -60,6 +56,36 @@ class EditorPidsTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "the process scan is macOS / Linux only")
     def test_another_project_is_not_matched(self):
         self.assertEqual(self.cli._editor_pids("/Users/me/Other"), [])
+
+
+class PinnedHealthTests(unittest.TestCase):
+    def setUp(self):
+        self.cli = load_cli()
+        self.session = mock.patch.object(self.cli, '_HttpSession')
+        self.session.start()
+        self.addCleanup(self.session.stop)
+
+    def test_client_reuses_discovery_health_and_refreshes_after_a_mode_change(self):
+        info = {'status': 'ok', 'instanceId': 'Editor_A', 'currentMode': 'approval',
+                'activeDesignDocs': ['one']}
+        with mock.patch.object(self.cli.UnitySkills, '_fetch_health',
+                               side_effect=[info, dict(info, currentMode='bypass'), None]) as fetch:
+            editor = self.cli.UnitySkills(url='http://localhost:8091', expect_instance='Editor_A')
+            snapshot = editor.get_server_status()
+            snapshot['activeDesignDocs'].clear()
+            self.assertEqual(editor.get_server_status(), info)
+            self.assertEqual(info['activeDesignDocs'], ['one'])
+            fetch.assert_called_once()
+            self.assertEqual(editor.get_server_status(refresh=True)['currentMode'], 'bypass')
+            self.assertEqual(editor.get_server_status(refresh=True)['status'], 'unavailable')
+            self.assertEqual(fetch.call_count, 3)
+
+    def test_pinned_health_rejects_other_and_missing_identities(self):
+        with mock.patch.object(self.cli.UnitySkills, '_fetch_health',
+                               side_effect=[{'instanceId': 'Other'}, {'status': 'ok'}]):
+            editor = self.cli.UnitySkills(url='http://localhost:8091', expect_instance='Editor_A')
+            self.assertEqual(editor.get_server_status()['errorCode'], 'INSTANCE_MISMATCH')
+            self.assertEqual(editor.get_server_status(refresh=True)['errorCode'], 'INSTANCE_MISMATCH')
 
 
 class WakeTests(unittest.TestCase):

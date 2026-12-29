@@ -1,11 +1,13 @@
-# CloudBehaviours Reference
+# Cloud Behaviours Reference
 
-Server-authoritative game logic authored as a C# class, with the client bindings — RPCs, synchronized
-state, push events — generated for you. Part of `com.unity.services.cloudcode`, requiring Unity 6000.5+.
+Server-authoritative game logic authored as a C# class, with the client script — RPCs, synchronized
+state, push events — generated for you. Part of `com.unity.services.cloudcode`, requiring Unity 6000.7+.
 
 Read this when the goal needs cloud-owned state that clients read but cannot write: shared match state,
 per-player secret state, server-owned timers. For request/response server logic with nothing to
 synchronize, plain Cloud Code modules are generally available and the better default.
+
+Relative Markdown links in this file are resolved from the `references/` folder, so a sibling reference is linked by its file name. Paths written in text, such as `references/cloud-code-modules.md`, resolve to the skill directory.
 
 ## Table of Contents
 
@@ -16,7 +18,7 @@ synchronize, plain Cloud Code modules are generally available and the better def
 - [Scopes](#scopes)
 - [Deployed names](#deployed-names)
 - [Generated code is not editable](#generated-code-is-not-editable)
-- [Client bindings](#client-bindings)
+- [Client script](#client-script)
 - [Per-viewer state with `[SyncView]`](#per-viewer-state-with-syncview)
 - [Calling another behaviour](#calling-another-behaviour)
 - [Timers](#timers)
@@ -30,16 +32,16 @@ synchronize, plain Cloud Code modules are generally available and the better def
 
 | Requirement | Detail |
 | :-- | :-- |
-| `com.unity.services.cloudcode` **`3.1.0-exp.1`**+ | Confirm in the project with **Create > Services > Cloud Behaviour Script** in the create menu |
-| Editor is 6000.5 or newer | every CloudBehaviours assembly is gated on `UNITY_6000_5_OR_NEWER` |
+| `com.unity.services.cloudcode` **`3.2.0`**+ | Confirm that `unity command --query create_cloudbehaviour` lists `services.cloudcode create_cloudbehaviour`, or that **Assets > Create > Services > Cloud Behaviour Script** exists |
+| Editor is 6000.7 or newer | every Cloud Behaviours assembly is gated on `UNITY_6000_7_OR_NEWER` |
 | Project is linked to a Unity Cloud project | required to deploy, and to authenticate at runtime |
 
 `Scope.MultiplayerSession` additionally needs `com.unity.services.multiplayer` installed. Player-scoped
-behaviours do not. One module can hold CloudBehaviours and native Cloud Code classes side by side.
+behaviours do not. One module can hold Cloud Behaviours and native Cloud Code classes side by side.
 
-If the create-menu entry is missing, say so and do not write CloudBehaviour code: the installed version
-does not carry CloudBehaviours and no amount of correct code will compile against it. Fall back to a plain
-stateful module unless the user asks for the experimental package.
+If both the command and the menu item are missing, say so and do not write Cloud Behaviour code: the installed version
+does not carry Cloud Behaviours and no amount of correct code will compile against it. Fall back to a plain
+stateful module unless the user asks to install a package version that includes them.
 
 ## Anti-Hallucination Reference
 
@@ -57,24 +59,30 @@ stateful module unless the user asks for the experimental package.
 | `Access.Service` endpoints called only from behaviours, via `I{Behaviour}` | calling one from the client -- the generated client has no method for it |
 | `Context.ServiceToken` inside a timer callback | `Context.PlayerId` -- it is `null`; a timer runs for no player |
 | `[SyncView("Hand")] internal List<Card> ProjectHand(string playerId)` | a `private` projection -- build error `CCSG142` |
-| client partial: `OnEnable` -> `EnableClient()`, `OnDisable` -> `DisableClient()` | hand-writing `EnableClient`, `Hydrate`, an RPC, or a synchronized property -- they are generated |
+| client partial: `OnEnable` -> `EnableClient()`, `OnDisable` -> `DisableClient()` | hand-writing `EnableClient`, `FetchStateAsync`, an RPC, or a synchronized property -- they are generated |
 | client calls the generated method: `await behaviour.PlayTurn(move)` | `CallModuleEndpointAsync("Behaviour", "PlayTurn", args)` from a behaviour's client |
-| `Synchronized`, `ScopeChanged`, `Fatal`, `Error`, `MessageReceived` on the generated bindings | any other event name for connection or state callbacks |
-| read synchronized fields in a `ScopeChanged` handler -- the client hydrated before raising it | calling `Hydrate()` on connect or reconnect -- it already ran, and yours is a second RPC |
+| `Synchronized`, `ScopeChanged`, `Failed`, `Error`, `MessageReceived`, `ConnectionStateChanged` on the client script | any other event name for connection or state callbacks. `MessageReceived` carries only `SendMessageAsync` messages: use `Synchronized` for state and the typed events for declared events. To receive native-function messages, subscribe with `SubscribeToPlayerMessagesAsync` or the scope variants |
+| read synchronized fields in a `ScopeChanged` handler -- the client fetched the current state before raising it | calling `FetchStateAsync()` after a successful connect or reconnect -- it already ran, and yours is a second RPC |
+| let the generated clients pre-warm the module host -- they arm the shared `ModuleHostWarmup.Default` when the game loads and it runs at sign-in | trying to call the warm route yourself -- `ModuleHostWarmup` is the only public entry and the generated code already arms it. A host without the warm route is skipped silently; a warm-up that runs out of retries raises `Failed` with `InvokerUnavailable` and the client is disabled before it fetches state, until `EnableClient()` asks for another warm-up |
 | `List<T>`, `T[]`, `Dictionary<,>` across the boundary | a custom `IEnumerable<T>` type -- compile-time error |
 | model types carrying only fields and properties | methods or constructors on a model -- not regenerated client-side; a computed or get-only property is error `CCSG131` |
 | behaviour class names unique within a module | two behaviours sharing a simple name across namespaces -- generator error |
+| the exact identifiers in code, commands and searches: the `CloudBehaviour` base class, the `[CloudBehaviourClient]` attribute and the namespace `Unity.Services.CloudBehaviours` | spelling an identifier with a space, or searching a project for "Cloud Behaviour" -- identifiers have no spaces. Prose says "Cloud Behaviours", and a user's request may use either spelling for the same feature |
 
 ## Creating the module
 
-Always create a new module with **Create > Services > Cloud Behaviour Script**, because the creator writes
-the module's `.ccmu` asset along with both assemblies, and the Deployment window lists only modules that
-have a `.ccmu`. A module built from hand-written asmdefs alone compiles and generates bindings, but never
-appears in the Deployment window, and nothing reports why. An agent without computer-use tools asks the
-user to run this menu step; with them, it runs the step itself.
+```bash
+unity command services.cloudcode create_module --module-name MatchModule --path Assets/CloudCode
+unity command services.cloudcode create_cloudbehaviour --behaviour-name MatchState --module-path Assets/CloudCode/MatchModule/MatchModule.ccmu
+```
 
-The first behaviour in a folder opens the Cloud Behaviour Module Creator, which writes
-`<ModuleName>.ccmu` at the module root and scaffolds two assemblies:
+Always create the module with these commands, or, when they are missing, with **Assets > Create > Services > Cloud Code Module Script** and then **Cloud Behaviour Script**. Never hand-author the module's `.asmdef` files or its
+Cloud Code Module (Unity) `.ccmu`, because the Deployment window lists only modules that have a `.ccmu` asset. A module built from
+hand-written asmdefs compiles, generates client code and passes tests, but never appears in the Deployment
+window, and nothing reports why.
+
+The first command writes `<ModuleName>.ccmu` at the module root and scaffolds the module's assemblies; the
+second adds the behaviour and the Cloud Behaviours assembly references. The module has two assemblies:
 
 | Folder | Assembly references | Platform |
 | :-- | :-- | :-- |
@@ -88,10 +96,10 @@ Two entries in that `Client/` row are easy to get wrong, and both fail as `CCSG1
   Editor-only. This is correct and does not break player builds: the generator emits stubs of the cloud
   types into the client assembly, so nothing Editor-only is carried into a player.
 - **A session-scoped behaviour needs the two multiplayer assemblies on the *client* assembly**, because
-  the generated client addresses its state through a `MultiplayerScopeProvider`. Installing
+  the generated client addresses its state through a `MultiplayerSessionScopeProvider`. Installing
   `com.unity.services.multiplayer` is not sufficient on its own — the references have to be there too.
 
-Use the table to check what the creator generated. The creator also wires the cloud reference, which a
+Use the table to check what the commands generated. They also wire the cloud reference, which a
 hand-written client asmdef usually misses. The split matters: the cloud assembly has no engine
 references, so `UnityEngine` types are unavailable server-side, and the generator needs both assemblies to
 reference it.
@@ -103,13 +111,12 @@ assembly name, GUID and script reference as it is:
 1. Stop until the user confirms a rollback point, such as a commit in their version control or a backup
    copy of the project, so a failed repair has a clean way back.
 2. Check the cloud asmdef against the `Cloud/` row of the table above and add any missing references. The
-   create menu refuses to add behaviours to a module whose cloud assembly lacks them.
+   create command refuses to add behaviours to a module whose cloud assembly lacks them.
 3. Write `<ModuleName>.ccmu` in the folder that holds both assembly folders, in the format and with the
    GUID rules in the `.ccmu` File Format section of `references/cloud-code-modules.md`.
    Take each GUID from the `guid:` line of the matching `.asmdef.meta` in this project, never from
    anywhere else, because a GUID resolves only in the project that minted it.
-4. Verify: the `.ccmu` imports with zero console errors, and the module is listed in
-   **Services > Deployment** under the cloud asmdef's name. If either check fails, restore the rollback
+4. Verify: `unity command script recompile` finishes with no errors in `script recompile_status`, and `unity command services.deployment list_items` lists the module under the cloud asmdef's name. If either check fails, restore the rollback
    point and read the console error before trying again.
 
 ## The authoring model
@@ -123,12 +130,12 @@ What you write, and what the generator writes for you:
    private members for everything that stays server-side.
 3. **The source generators run on every compile** and emit two halves from that one class:
    - the **Cloud Code module** itself — a `[CloudCodeFunction("Behaviour__Method")]` per public method,
-     the `Behaviour_Hydrate` endpoint, and the synchronization that pushes state to clients in scope.
+     the `Behaviour_FetchState` endpoint, and the synchronization that pushes state to clients in scope.
      This is what gets deployed and what the service runs.
-   - the **client bindings** — the other half of your `partial` client class, carrying the RPC methods
+   - the **generated part of the client script** — the other half of your `partial` client class, carrying the RPC methods
      (except `Access.Service` endpoints, which clients cannot call),
      the read-only synchronized properties and the `UnityEvent`s your game code calls and subscribes to.
-4. **Your game client uses the bindings** like any other component: enable it, call the generated
+4. **Your game client uses the client script** like any other component: enable it, call the generated
    methods, react to `Synchronized` and to your own push events.
 
 Neither generated half appears under `Assets/`; both are compiler output, regenerated on each compile.
@@ -164,7 +171,7 @@ public class MatchState : CloudBehaviour
 using Unity.Services.CloudBehaviours;
 using UnityEngine;
 
-[CloudBehaviour(typeof(MatchState))]
+[CloudBehaviourClient(typeof(MatchState))]
 public partial class MatchStateClient : MonoBehaviour
 {
     protected virtual void OnEnable() => EnableClient();
@@ -177,7 +184,7 @@ public partial class MatchStateClient : MonoBehaviour
 }
 ```
 
-Write only `OnEnable`/`OnDisable` and your own logic. `EnableClient`, `DisableClient`, `Hydrate`, the
+Write only `OnEnable`/`OnDisable` and your own logic. `EnableClient`, `DisableClient`, `FetchStateAsync`, the
 RPC methods, the synchronized properties, and the `UnityEvent`s are all generated — implementing any of
 them by hand collides with the generated partial.
 
@@ -210,7 +217,7 @@ Two traps live in that table:
 | `[StateScope(Scope.MultiplayerSession)]` | per session, shared by all members | `Access.SessionMember` | turn state, shared match state |
 
 `[StateScope]` is **mandatory**. A behaviour without one is `CCSG126`, an error that aborts generation
-for the whole module — there is no stateless or non-scoped CloudBehaviour. (Plain Cloud Code functions
+for the whole module — there is no stateless or non-scoped Cloud Behaviour. (Plain Cloud Code functions
 do default to `Access.Global` when unscoped; behaviours do not work that way.) For stateless
 request/response work, use a plain Cloud Code module instead.
 
@@ -221,16 +228,19 @@ state → `MultiplayerSession`. Override per endpoint with `[CloudCodeAccess(...
 ## Deployed names
 
 The generator emits one Cloud Code function per endpoint, and these strings appear in logs, in the
-Deployment window, and anywhere a function name is passed as a string (timers, for instance):
+Deployment window, and anywhere a function name is passed as a string (timers, for instance). Pushes
+travel under message types starting with the reserved `cloudbehaviour:` prefix, which the SDK keeps out of
+the game's own message subscriptions:
 
 | Thing | Deployed name |
 | :-- | :-- |
 | RPC `Method` on behaviour `B` | `B__Method` |
-| Hydration | `B_Hydrate` (single underscore) |
-| State sync push | `B__Synchronize` |
-| Push event `Ev` | `B__Ev` |
+| State fetch | `B_FetchState` (single underscore) |
+| State sync push (message type) | `cloudbehaviour:B.Synchronize` |
+| Push event `Ev` (message type) | `cloudbehaviour:B.Ev` |
+| `SendMessageAsync("T", …)` (message type) | `cloudbehaviour:B.custom.T` |
 
-Two behaviours in one module may declare the same *method* name — bindings resolve by full type identity.
+Two behaviours in one module may declare the same *method* name — client scripts resolve by full type identity.
 Their **class** names must differ, though, even across namespaces: the generated `{module}Extensions`
 aggregator derives `Add{Name}Client` and short-name type references from the simple name, so duplicates
 are reported as an error.
@@ -247,7 +257,7 @@ limited to four parameters.
 
 The generator runs on every compilation and emits sources the compiler holds in memory — they never
 appear under `Assets/` and are not checked in. To regenerate, recompile. When generated code looks
-wrong, fix the cloud class or the bindings class; there is nothing to edit in the output.
+wrong, fix the cloud class or the client class; there is nothing to edit in the output.
 
 ### Reading the generated sources
 
@@ -302,7 +312,7 @@ Generated/
 
 The file name is the hint name — `{Namespace}.{Type}.g.cs` — so a member you expected on the client is
 either in `…MatchStateClient.g.cs` or it was never generated, which is the whole diagnosis. Read the
-bindings file to see what the client actually got, and the manifest file to see the endpoint names and
+client file to see what the client actually got, and the manifest file to see the endpoint names and
 the `_Sync` payload the cloud will push.
 
 This is build output: it is rewritten on every compile, editing it changes nothing, and it does not
@@ -315,11 +325,11 @@ folder and ignore only the contents:
 Generated/**/*.cs
 ```
 
-## Client bindings
+## Client script
 
 ### What the generator emits
 
-For `[CloudBehaviour(typeof(TCloud))] public partial class MyClient : MonoBehaviour`, the generated half
+For `[CloudBehaviourClient(typeof(TCloud))] public partial class MyClient : MonoBehaviour`, the generated half
 of the partial contains:
 
 ```csharp
@@ -330,24 +340,25 @@ public CloudCodeScope Scope { get; }       // the scope provider's current scope
 public bool IsClientEnabled { get; }
 
 public UnityEvent ScopeChanged;
-public UnityEvent<CloudBehaviourException> Fatal;
-public UnityEvent<CloudBehaviourError> Error;
-public UnityEvent<IMessageReceivedEvent> MessageReceived;
+public UnityEvent<CloudBehaviourClientException> Failed;
+public UnityEvent<CloudBehaviourClientException> Error;
+public UnityEvent<IMessageReceivedEvent> MessageReceived;   // only SendMessageAsync messages of this behaviour and scope
 public UnityEvent Synchronized;
+public UnityEvent<EventConnectionState> ConnectionStateChanged;   // Unsynced, Error, Subscribed
 
 public void EnableClient();
 // MultiplayerSession scope also: EnableClient(string sessionType), EnableClient(ISession),
 //                                EnableClient(SessionObserver), EnableClient(MultiplayerSession)
 // Player scope also:             EnableClient(string playerId)
 public void DisableClient();
-public async Task Hydrate();
+public async Task FetchStateAsync();
 
 // one read-only property per synchronized member:   public int Round { get; private set; }
 // one UnityEvent per push channel:                  public UnityEvent<string> RoundEnded;
 // one async method per client-callable RPC:         public async Task<string> PlayTurn(string move);
 ```
 
-The binding creates a `PlayerScopeProvider` or `MultiplayerScopeProvider` according to the cloud
+The client script creates a `PlayerScopeProvider` or `MultiplayerSessionScopeProvider` according to the cloud
 class's `[StateScope]`, so the common case needs no wiring. The provider isn't exposed; choose what to
 bind to with the `EnableClient` overload instead.
 
@@ -363,9 +374,10 @@ down. Calling any `EnableClient` overload twice without an intervening `DisableC
 does nothing. To rebind to a different target, call `DisableClient()` first.
 
 RPCs need a resolved scope. Rather than firing calls immediately after enabling, drive them from user
-input or from `ScopeChanged`, which raises once the provider has a scope and the client has tried to
-hydrate against it. Gate state-dependent work on `Synchronized`, or on the absence of
-`HydrationFailedOnConnect` (see [Hydration](#hydration)), because `ScopeChanged` also follows a failed hydrate. `Scope` itself goes non-null earlier — the moment the provider resolves — so polling
+input or from `ScopeChanged`, which raises once the provider has a scope and the client has fetched the
+current state. If that first fetch fails, the client stops with `Failed` and `FetchStateFailedOnConnect` and
+raises no `ScopeChanged` (see [Fetching state](#fetching-state)). Gate state-dependent work on `Synchronized`
+or `ScopeChanged`. `Scope` itself goes non-null earlier — the moment the provider resolves — so polling
 `Scope != null` hands you a scope whose synchronized fields are not populated yet.
 
 ### Choosing what to bind to
@@ -376,7 +388,7 @@ other code. Leaving them empty is the useful default:
 
 | Scope | Target | Empty means | Set means |
 | :-- | :-- | :-- | :-- |
-| `MultiplayerSession` | `TargetSessionType` | adopt the single active session; if more than one is active the binding reports `CloudBehaviourExceptionReason.AmbiguousSessions` | watch only for sessions of that type — must match `SessionOptions.Type` used at create/join/matchmaking |
+| `MultiplayerSession` | `TargetSessionType` | adopt the single active session; if more than one is active the client script reports `CloudBehaviourClientExceptionReason.AmbiguousSessions` | watch only for sessions of that type — must match `SessionOptions.Type` used at create/join/matchmaking |
 | `Player` / none | `TargetPlayerId` | follow the signed-in player | bind to that specific player id |
 
 To choose the target from code, call the matching overload instead: `EnableClient(sessionType)`,
@@ -387,7 +399,7 @@ Inspector.
 ### Reacting to state and events
 
 Synchronized members arrive as read-only properties; `Synchronized` raises after each applied update
-(an RPC return, an incoming push, or the hydrate that runs when the scope resolves). Refreshing UI
+(an RPC return, an incoming push, or the state fetch that runs when the scope resolves). Refreshing UI
 from `Synchronized` decouples the view from individual RPCs:
 
 ```csharp
@@ -412,55 +424,117 @@ Remove runtime listeners in `OnDisable`: `UnityEvent` keeps them across disable 
 
 Because these are `UnityEvent`s, listeners can also be wired in the Inspector.
 
-### Hydration
+### Fetching state
 
-A client hydrates itself when its scope resolves: it pulls current state through the `B_Hydrate`
+A client fetches the current state itself when its scope resolves: it pulls it through the `B_FetchState`
 endpoint, applies it, and only then raises `ScopeChanged`, with `Synchronized` immediately after. A
 `ScopeChanged` handler can therefore read synchronized fields directly — they are already current,
-provided the hydrate succeeded (see below) — and a client that connects and does nothing else still holds server state.
+provided the state fetch succeeded (see below) — and a client that connects and does nothing else still holds server state.
 
-If that first hydrate fails, `Error` is raised with `HydrationFailedOnConnect` *before*
-`ScopeChanged`; `ScopeChanged` still follows, no `Synchronized` does, and the fields keep their
-previous or default values. An `Error` handler therefore runs on a client that has not yet announced
-its scope — `Scope` is already set, so calling `Hydrate()` from that handler is legal.
+Every generated client arms the shared `ModuleHostWarmup.Default` (`Unity.Services.CloudCode`) when the
+game loads, so the project's module host — the per-project process that runs every C# module, which the
+service calls the invoker — is warmed once a player signs in, and the client waits for the warm-up before
+its first state fetch. Read the warm-up's retry policy and idle timing in the installed package's docs, only
+the `.md` files in `<project-folder>/Library/PackageCache/com.unity.services.cloudcode@*/Documentation~/`,
+not from memory, because they change between package versions; read them again if a warm-up fails. If the host never becomes ready, the client
+stops through `Failed` with `InvokerUnavailable`: it is disabled before it fetches state or raises
+`ScopeChanged`, and `EnableClient()` asks for another warm-up. A client on its own `IUnityServices`
+instance (a virtual player) gets a private warm-up that `DisableClient()` resets. A project without
+behaviour clients, or one that wants the host warm before the first native module call, arms the same
+instance itself with `ModuleHostWarmup.Default.Arm()`; it waits for services and sign-in on its own.
+Warming does not make a freshly deployed module callable any sooner.
+
+If that first state fetch fails the client stops the same way: `Failed` with `FetchStateFailedOnConnect`,
+the scope withdrawn, no `ScopeChanged` for it and no `Synchronized`. A `ScopeChanged` that finds
+`Scope` set therefore means the module host is up and the synchronized fields hold the server's
+current state — it is the safe point to start calling the behaviour.
 
 Every RPC return also carries the caller's fresh view of synchronized state, so a client that calls
-an RPC does not need to hydrate either.
+an RPC does not need to fetch state either.
 
-That leaves `Hydrate()` for two cases: catching up inside a live scope after a period of not
-listening, and recovering from `HydrationFailedOnConnect`. A reconnect is not one of them — it
-re-resolves the scope, which hydrates.
+That leaves `FetchStateAsync()` for one case: catching up inside a live scope after a period of not
+listening. A reconnect is not one — the client fetches the current state itself when the subscription recovers. Only when that fetch fails (`Error` with `FetchStateFailedOnReconnect`, see [Failures](#failures)) do you call `FetchStateAsync()` yourself.
 
-Connecting costs one hydrate RPC per scope resolution, per client. A pooled client toggled
+Connecting costs one state-fetch RPC per scope resolution, per client. A pooled client toggled
 repeatedly, or many behaviours on one player, pays it each time.
 
 ### Failures
 
 Two events, split by whether the client survives.
 
-`Fatal` carries a `CloudBehaviourException` whose `Reason` is one of `Unknown`, `SubscriptionError`,
-`Kicked`, or `AmbiguousSessions`. The client is **already disabled** by the time handlers run —
-`IsClientEnabled` is false and nothing further arrives until `EnableClient()` is called again. Do not
-call it from the handler: a failure that reproduces immediately would recurse. `AmbiguousSessions` in
-particular means the project has multiple active sessions and the binding cannot guess — set
-**Target Session Type** in the Inspector, or call `EnableClient(sessionType)`.
+`Failed` carries a `CloudBehaviourClientException` whose `Reason` is one of `Unknown`,
+`SubscriptionError`, `Kicked`, `AmbiguousSessions`, `FetchStateFailedOnConnect` or
+`InvokerUnavailable`. The client is **already disabled** by the time handlers run — `IsClientEnabled`
+is false, `Scope` is withdrawn and nothing further arrives until `EnableClient()` is called again. Do
+not call it from the handler: a failure that reproduces immediately would recurse; schedule the retry
+with a delay instead. `AmbiguousSessions` means the project has multiple active sessions and the
+client script cannot guess — set **Target Session Type** in the Inspector, or call `EnableClient(sessionType)`.
+`InvokerUnavailable` and `FetchStateFailedOnConnect` are connect-time failures: the module host could
+not be warmed, or the first state fetch failed, so the client never announced that scope. A call that
+fails after the scope resolved throws to its caller and does not stop the client.
 
-`Error` carries a `CloudBehaviourError` and reports a failure the client **carries on from**: it keeps
-its `Scope` and stays enabled. Read `Reason` to decide whether to retry. Today the only value besides
-`Unknown` is `HydrationFailedOnConnect` — the client could not fetch server state when its scope
-resolved, so synchronized fields still hold their previous or default values. Call `Hydrate()` to try
-again.
+`Error` also carries a `CloudBehaviourClientException` and reports a failure the client **carries on
+from**: it keeps its `Scope` and stays enabled. Its reasons besides `Unknown` are `MessageError` and
+`FetchStateFailedOnReconnect`.
+
+`MessageError` means a synchronization or push-event message from the behaviour could not be read or
+applied, usually because the payload no longer matches the client's generated types after a
+redeploy. The message is dropped: synchronized fields are unchanged and neither the push event nor
+`MessageReceived` is raised for it. The detail names the message type. Regenerate the client against
+the deployed module; there is nothing to retry at runtime.
+
+`FetchStateFailedOnReconnect` means the subscription came back but fetching the current state failed.
+The client stays connected and its synchronized fields keep their earlier values until the next push,
+call or `FetchStateAsync()`. The failure is also logged as an error.
 
 ```csharp
-Fatal.AddListener(e => Debug.LogError($"client stopped: {e.Reason}"));
+Failed.AddListener(e =>
+{
+    switch (e.Reason)
+    {
+        case CloudBehaviourClientExceptionReason.AmbiguousSessions:
+            // Configuration problem: pick a session type; re-enabling will not help.
+            break;
+        case CloudBehaviourClientExceptionReason.InvokerUnavailable:
+        case CloudBehaviourClientExceptionReason.FetchStateFailedOnConnect:
+        case CloudBehaviourClientExceptionReason.SubscriptionError:
+        case CloudBehaviourClientExceptionReason.Kicked:
+            StartCoroutine(ReEnableAfterDelay()); // never EnableClient() from inside the handler
+            break;
+        default:
+            // Unknown, or a reason this reference does not list: the client is already disabled, so log it.
+            Debug.LogError(e.Message);
+            break;
+    }
+});
 Error.AddListener(e =>
 {
-    if (e.Reason == CloudBehaviourErrorReason.HydrationFailedOnConnect)
-        _ = Hydrate();
+    switch (e.Reason)
+    {
+        case CloudBehaviourClientExceptionReason.MessageError:
+            // Client and module disagree on a payload; regenerate the client. Nothing to retry.
+            break;
+        case CloudBehaviourClientExceptionReason.FetchStateFailedOnReconnect:
+            StartCoroutine(FetchStateAfterDelay()); // the client's own fetch after the reconnect failed: fetch the state yourself
+            break;
+        default:
+            // Unknown, or a reason this reference does not list: the client carries on, so log it.
+            Debug.LogWarning(e.Message);
+            break;
+    }
 });
 ```
 
 Both also log to the console, so an unhandled failure is not silent.
+
+### Connection state
+
+`ConnectionStateChanged` reports the player's message channel, not a failure of the client:
+`Unsynced` means the channel dropped, so pushes sent until it recovers are missed; `Error` means
+resubscribing failed; `Subscribed` means it recovered. After `Subscribed` the client fetches the
+current state itself and raises `Synchronized`, or `Error` with `FetchStateFailedOnReconnect` if that
+fetch fails. Use it for a "reconnecting" indicator, and let `Synchronized` drive the view, because a
+recovered channel carries no state of its own.
 
 ## Per-viewer state with `[SyncView]`
 
@@ -501,7 +575,7 @@ hand to every player.
   like a field (`"Hand"`, not `"ProjectHand"`).
 - The `playerId` passed in is always the id of the player the payload is being built for — the viewer
   about to receive this value, not whoever triggered the call. On an RPC return that is the caller, on a
-  push it is each recipient in turn, and on `Hydrate()` it is the player asking. Build the value for
+  push it is each recipient in turn, and on `FetchStateAsync()` it is the player asking. Build the value for
   *that* player and nothing else.
 - When the invocation has no calling player — a timer callback, or a cross-behaviour call — the
   **return value** carries an empty envelope rather than calling projections with an empty id. This is
@@ -518,7 +592,7 @@ hand to every player.
 Per-viewer control applies to synchronized state. A declared event is pushed to everyone in scope, and a
 check inside the method decides only whether the event fires, not who receives it. When only some players
 should hear about something, push to each of them with
-`Push.SendPlayerMessageAsync(Context, message, messageType, playerId)` instead of invoking an event.
+`PushClient.SendPlayerMessageAsync(Context, message, messageType, playerId)` instead of invoking an event.
 
 ## Calling another behaviour
 
@@ -610,7 +684,7 @@ directly — the callee's synchronized members are not part of what the caller r
 - **`[CloudCodeService]` on the injected parameter is mandatory.** Without it the build fails with
   `CCSG136`.
 - **Injected parameters are not part of the interface.** The generator strips every
-  `[CloudCodeService]` parameter from `I{Behaviour}`, exactly as it does from the client bindings, so
+  `[CloudCodeService]` parameter from `I{Behaviour}`, exactly as it does from the client script, so
   name only the endpoint's real arguments. Do not pass `null` as a placeholder for an injected slot —
   there is no slot. An endpoint declared
   `Task FlushScores(int round, [CloudCodeService] ILeaderboard leaderboard)` is called as
@@ -752,9 +826,13 @@ public int FramesSinceStart;        // synced for display, not worth persisting
 Only serialized members survive: the runtime may rehydrate the instance between calls, so anything held
 in a plain private field is gone by the next invocation.
 
-Custom serialization with `IStateSerializer` isn't supported on a CloudBehaviour yet, and implementing it
-is error `CCSG157`. Don't suggest it for state migration; use the attributes above and keep saved members
-backward compatible.
+A Cloud Behaviour can implement `IStateSerializer`. The runtime then calls its `OnSerialize` and
+`OnDeserialize` to persist its state instead of using the default serializer, so the member rules above
+don't apply to it, and the two methods aren't exposed as endpoints. If the build reports error `CCSG157`,
+the installed package is older than `3.2.0-exp.1`: update the package or leave `IStateSerializer` out.
+For state migration, use the attributes above and keep saved members backward compatible, or implement
+`IStateSerializer` and own the format, as described under
+[Custom serialization](cloud-code-modules.md#custom-serialization) in the Cloud Code modules reference.
 
 A persisted data type can't hide an inherited member unless both are properties of the same type. The
 server can't save two members with one name, so that pair is error `CCSG156`. Rename one, or add
@@ -843,14 +921,23 @@ owner. When a timer, a service call or another player's `Global` call changes th
 the synchronization push and the events. A caller who isn't the owner gets only the RPC return. Don't
 design a player-scoped behaviour as though other clients will be pushed to.
 
-For a raw push outside synchronization, `SendMessageAsync(messageType, payload)` sends to every session
-member for `Scope.MultiplayerSession`, and to the owner for `Scope.Player`. Declared events are usually
-clearer than raw messages.
+For a raw push outside synchronization, `SendMessageAsync(messageType, message)` sends to every session
+member for `Scope.MultiplayerSession`, and to the owner for `Scope.Player`. Only clients of that behaviour
+bound to the same scope receive it, through the generated client's `MessageReceived` event (`MessageType` is
+exactly what you passed, `Message` is the JSON of the message). It never reaches the game's own
+`SubscribeTo...MessagesAsync` subscriptions, because the SDK withholds `cloudbehaviour:`-prefixed messages
+from them. Both push limits leave less room than they seem to: the message's JSON travels escaped inside an
+envelope that counts toward the message size limit, and the prefix `cloudbehaviour:<BehaviourClass>.custom.`
+counts toward the type length limit. Before sizing a payload or choosing a long `messageType`, read the
+`<remarks>` on `SendMessageAsync` in the installed Cloud Code package, because they state the current limits
+and what the envelope and prefix take; read them again after a size failure. A type that's too long throws
+`ArgumentException`, whose message gives the bytes left for `messageType`, and sends nothing. Declared events
+are usually clearer than raw messages.
 
 ### Model types
 
 Custom classes, structs, and enums referenced from public fields, properties, endpoint parameters/returns,
-or event payloads are regenerated in the client bindings assembly. The regenerated version carries the
+or event payloads are regenerated in the client assembly. The regenerated version carries the
 public fields and properties (as `{ get; set; }`) and enum members — nothing else.
 
 ```csharp
@@ -881,7 +968,7 @@ A method is only dropped from the client stub. A member that can be read but not
 computed or get-only property, can't round-trip, so the build fails with `CCSG131`.
 
 Nested types referenced by a model are generated recursively and stay nested inside their containing
-type. Enum bindings preserve the underlying type (`byte`, `long`, …), so values outside `int` range are
+type. Generated enums preserve the underlying type (`byte`, `long`, …), so values outside `int` range are
 safe. Types that share a simple name across different namespaces are generated separately.
 
 A model type cannot inherit from a `[CloudCodeService]` type — service objects hold server-only state
@@ -898,7 +985,7 @@ classes/structs, and `List<T>`/arrays/dictionaries of those.
 
 ## Endpoint access control
 
-Every CloudBehaviour endpoint has an access level. Left alone it is derived from the class scope, which
+Every Cloud Behaviour endpoint has an access level. Left alone it is derived from the class scope, which
 is the right answer most of the time:
 
 | Class scope | Resolved access |
@@ -926,7 +1013,7 @@ public class Match : CloudBehaviour
 }
 ```
 
-An `Access.Service` endpoint gets no method on the generated client binding, so calling it from game
+An `Access.Service` endpoint gets no method on the generated client code, so calling it from game
 code is a compile error rather than a runtime `403`. Behaviours still reach it through `I{Behaviour}`
 (`ScheduleAsync`, `ForScope`).
 
@@ -969,26 +1056,34 @@ breakpoints, and lets Play mode talk to real cloud logic without a round trip to
   failing at runtime.
 - A module whose source changed is **redeployed automatically** onto the running server — no stop/start
   cycle. Redeploy happens after a recompile, outside Play mode only. **Nothing deploys to the local server
-  during Play mode**, not even an explicit `services_deployment_item_deploy`, which is refused. A
+  during Play mode**, not even an explicit `services.deployment deploy_items`, which is refused. A
   `404 function-not-found` for an endpoint added while playing means the module isn't deployed yet: exit
   Play mode, wait for `Local Cloud Code server reloaded` in the Console, then re-enter. Same known limitation
   as modules: see
-  the Deploying via the Deployment Window section of `references/cloud-code-modules.md`.
+  the Deploying section of `references/cloud-code-modules.md`.
 - The server won't start without an active services environment: see
   the Running the Local Cloud Code Server section of `references/cloud-code-modules.md`.
 - On startup the server checks for port conflicts and a usable .NET runtime, and a server that dies during
   startup reports why.
+- **Local is not a sandbox, and not every design can be rehearsed on it.** It isolates the behaviour's own
+  state and push traffic; everything the behaviour then calls - Cloud Save, Secret Manager, Lobby -
+  is the live service for the active environment, and its writes are real. Player identity is not validated
+  locally. Session membership *is*, against the real Lobby service, so a session id with no lobby behind it
+  fails locally the same way it fails deployed. The full table is in
+  `<project-folder>/Library/PackageCache/com.unity.services.cloudcode@*/Documentation~/Authoring/cloud_code_local_server.md`.
+- Local or remote is decided **when Play mode is entered**, from whether the server is running, and the
+  server is stopped when the Editor quits - so the first Play session after reopening a project is remote.
 
-### The binding Inspector
+### The client Inspector
 
-The generator also emits a custom Inspector for each bindings component, which is the fastest way to see
-what a binding is actually doing at runtime. In Play mode it shows:
+The generator also emits a custom Inspector for each client component, which is the fastest way to see
+what a client is actually doing at runtime. In Play mode it shows:
 
-- a live connection-status indicator and the resolved player or session identifier — so a binding that
+- a live connection-status indicator and the resolved player or session identifier — so a client that
   never resolved a scope is visible without adding a single log line;
 - the current value of every synchronized member and `[SyncView]` projection, read-only;
-- `UnityEvent` slots for `ScopeChanged`, `Fatal`, `Error`, `MessageReceived`, `Synchronized`, and each
-  push event, so listeners can be wired without code.
+- `UnityEvent` slots for `ScopeChanged`, `Failed`, `Error`, `MessageReceived`, `Synchronized`,
+  `ConnectionStateChanged`, and each push event, so listeners can be wired without code.
 
 Check it before instrumenting anything. A missing member points at generation (see
 [Generator diagnostics](#generator-diagnostics)); a resolved scope with stale values points at the push
@@ -1002,17 +1097,20 @@ Two independent switches:
 | :-- | :-- |
 | Server-side, inside a behaviour | `Logger` on the base class (`Microsoft.Extensions.Logging.ILogger`) |
 | Cloud Code's own Editor/authoring logging, including local server operation | **Verbose Logging** in **Project Settings > Services > Cloud Code**, backed by the `ENABLE_UNITY_CLOUD_CODE_AUTHORING_VERBOSE_LOGGING` define |
-| Client-side binding traffic — scope resolution, pushes, RPC calls | add the `ENABLE_CLOUDBEHAVIOUR_LOGS` scripting define; the generated bindings' log calls are `[Conditional]` on it, so they compile out without it |
+| Client-side traffic — scope resolution, pushes, RPC calls | add the `ENABLE_CLOUDBEHAVIOUR_LOGS` scripting define; the generated client code's log calls are `[Conditional]` on it, so they compile out without it |
+
+`Logger` follows the same rules as a module's `ILogger<T>`: no asmdef edit, no logging DLL, and no
+`Console` calls. See [Logging](cloud-code-modules.md#logging).
 
 Local server infrastructure logging defaults to non-verbose, so turn Verbose Logging on before chasing a
 deployment or connection problem.
 
 ### Deployment
 
-CloudBehaviour modules appear in the **Deployment** window as Cloud Code modules and deploy from there to
-the linked UGS project. A module asset is a `.ccmu` file; its inspector offers deployment actions and a
-summary of the last successful deployment. The window finds modules only through their `.ccmu`, so a module
-that is missing from it has no `.ccmu`. Repair it by adding one (see
+Cloud Behaviour modules deploy as Cloud Code modules, with
+`unity command services.deployment deploy_items --paths <path to .ccmu>`, to the linked UGS project. A module asset is a `.ccmu` file; its inspector offers deployment actions and a
+summary of the last successful deployment. Deployment finds modules only through their `.ccmu`, so a module
+missing from `services.deployment list_items` has no `.ccmu`. Repair it by adding one (see
 [Creating the module](#creating-the-module)).
 
 Names come from the **cloud assembly (asmdef) name**, not the `.ccmu` asset name. While the local server
@@ -1023,7 +1121,7 @@ applies**: after roughly 15 minutes without traffic the worker shuts down and th
 latency spike while it starts again. Budget for it in the UX — do not put a tight timeout on the first
 call after an idle period, and do not treat that first slow response as a failure.
 
-### When the generated bindings do not compile
+### When the generated client code does not compile
 
 Work through it in this order, since the later steps are rarer:
 
@@ -1036,17 +1134,17 @@ Work through it in this order, since the later steps are rarer:
    skipped for synchronization, unsupported collection types, and duplicate names are all reported there
    rather than as mystery type errors.
 4. Confirm no generated member has been implemented by hand in the partial (`EnableClient`,
-   `DisableClient`, `Hydrate`, an RPC, a synchronized property).
-5. Confirm the editor is 6000.5+ — both scaffolded assemblies are gated behind `UNITY_6000_5_OR_NEWER`,
+   `DisableClient`, `FetchStateAsync`, an RPC, a synchronized property).
+5. Confirm the editor is 6000.7+ — both scaffolded assemblies are gated behind `UNITY_6000_7_OR_NEWER`,
    so on an older editor the types simply do not exist and every reference to them fails.
 
 ## Generator diagnostics
 
-The generator reports problems as compiler diagnostics with ids of the form `CCSG1xx` (CloudBehaviours;
-`CCSG2xx` is native modules, `CCSG3xx` bindings). They surface in the Console and in the IDE like any
+The generator reports problems as compiler diagnostics with ids of the form `CCSG1xx` (Cloud Behaviours;
+`CCSG2xx` is native modules, `CCSG3xx` is client scripts). They surface in the Console and in the IDE like any
 other compiler message, and severities can be adjusted through `.editorconfig`.
 
-**Read them before assuming the generator is broken.** Most CloudBehaviour problems are reported, name
+**Read them before assuming the generator is broken.** Most Cloud Behaviour problems are reported, name
 the offending member, and say what was kept and what was dropped.
 
 **An error that aborts generation takes every generated member with it.** The client partial then has no
@@ -1075,8 +1173,9 @@ Common ones, by what they tell you:
 | `CCSG142` | `[SyncView]` method that isn't `public` or `internal` | error | Make the `[SyncView]` method `public` or `internal` |
 | `CCSG127` | `Scope.MultiplayerSession` client assembly missing `Unity.Services.CloudBehaviours.Multiplayer.Runtime` / `Unity.Services.Multiplayer` references — the message names both. Fires even with the package installed | error | Add the two assembly references the message names to the client assembly |
 | `CCSG118` | Members of different kinds sharing a name — all of them dropped | error | Rename the members so no two kinds share a name |
+| `CCSG179` | A generated push type, `cloudbehaviour:<Class>.Synchronize` or `cloudbehaviour:<Class>.<Event>`, is over the push service's type length limit (the message gives both), so every push of it would fail | error | Shorten the class or event name the message names |
 | `CCSG117` | Duplicate member name within a behaviour — first declaration kept | **warning** | Rename the duplicate member |
-| `CCSG119` | Member name reserved by the generated bindings class | **warning** | Rename the member away from the bindings class name |
+| `CCSG119` | Member name reserved by the generated part of the client class | **warning** | Rename the member away from the client class name |
 | `CCSG113` | Read-only synchronized member ignored: a `readonly` field, or a get-only or computed property | **warning** | Give the member a setter if it must synchronize |
 | `CCSG158` | `public static` or `const` member on a behaviour — not synchronized | **warning** | Move the value to a synchronized instance member if clients need it |
 | `CCSG114` | Unsupported event handler type, including more than four payload parameters | **warning** | Use a supported handler type with at most four payload parameters |
@@ -1099,10 +1198,10 @@ These compile and then do nothing, which is what makes them expensive:
 - **Push events are never replayed**, so a late joiner sees nothing; lasting state belongs in a
   synchronized field.
 - **Player-scoped behaviours push to no other clients.** State reaches that one client through RPC
-  returns, the hydrate on connect, and `Hydrate()`.
+  returns, the state fetch on connect, and `FetchStateAsync()`.
 - **A module without a `.ccmu` never reaches the Deployment window.** Hand-written asmdefs compile and
-  generate bindings, but nothing lists the module for deployment and nothing warns. Create new modules
-  through the menu, and repair an existing one by adding its `.ccmu` (see
+  generate client code, but nothing lists the module for deployment and nothing warns. Create new modules
+  with the create commands, and repair an existing one by adding its `.ccmu` (see
   [Creating the module](#creating-the-module)).
 - **Model types are data only.** Methods and constructors are not regenerated on the client — the stub
   carries the public fields and properties, nothing else. A computed or get-only property is error

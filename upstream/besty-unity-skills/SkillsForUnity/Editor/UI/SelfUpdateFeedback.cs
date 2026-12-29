@@ -45,6 +45,11 @@ namespace UnitySkills
         {
             argument = null;
             if (probe == null) return null;
+            if (probe.Track == LocalUpdateTrack.GitTag)
+            {
+                argument = probe.Branch ?? probe.HeadLabel ?? LocalSelfUpdateService.ShortSha(probe.HeadSha);
+                return "update_mode_git_tag_fmt";
+            }
             if (probe.IsOfficialClone)
             {
                 argument = probe.HeadLabel ?? probe.Branch ?? LocalSelfUpdateService.ShortSha(probe.HeadSha);
@@ -129,6 +134,62 @@ namespace UnitySkills
                 SkillsLocalization.Get("update_archive_unverified_title"),
                 SkillsLocalization.Get("update_archive_unverified_body_fmt", probe?.PackageDir, probe?.MarkerRoot),
                 SkillsLocalization.Get("update_archive_unverified_continue"),
+                SkillsLocalization.Get("dialog_cancel"));
+        }
+
+        /// <summary>
+        /// Asks before stashing the working tree of a clone whose HEAD stayed behind after a legacy ZIP overwrite.
+        /// </summary>
+        internal static bool ConfirmLegacyCloneStashSync(LocalUpdateResult result)
+        {
+            var probe = result?.Probe ?? new LocalUpdateProbe();
+            var repo = probe.RepoRoot ?? probe.MarkerRoot ?? probe.PackageDir;
+            return EditorUtility.DisplayDialog(
+                SkillsLocalization.Get("update_legacy_stash_title"),
+                SkillsLocalization.Get("update_legacy_stash_body_fmt",
+                    repo,
+                    result?.HeadPackageVersion ?? LocalSelfUpdateService.ShortSha(result?.FromSha),
+                    result?.DiskPackageVersion ?? string.Empty,
+                    result?.EntryCount ?? 0),
+                SkillsLocalization.Get("update_legacy_stash_continue"),
+                SkillsLocalization.Get("dialog_cancel"));
+        }
+
+        /// <summary>
+        /// Asks before replacing a vendored package folder that has manual edits beyond the last self-update.
+        /// </summary>
+        internal static bool ConfirmVendoredOverwrite(string packageDir, IReadOnlyList<string> entries, int count)
+        {
+            return EditorUtility.DisplayDialog(
+                SkillsLocalization.Get("update_vendored_overwrite_title"),
+                SkillsLocalization.Get("update_vendored_overwrite_body_fmt", packageDir, FormatEntries(entries, count)),
+                SkillsLocalization.Get("update_vendored_overwrite_continue"),
+                SkillsLocalization.Get("dialog_cancel"));
+        }
+
+        /// <summary>
+        /// Asks after a real merge conflict in an official clone whether to save local edits to git stash and sync.
+        /// </summary>
+        internal static bool ConfirmConflictStashSync(LocalUpdateResult result)
+        {
+            var probe = result?.Probe ?? new LocalUpdateProbe();
+            var repo = probe.RepoRoot ?? probe.MarkerRoot ?? probe.PackageDir;
+            return EditorUtility.DisplayDialog(
+                SkillsLocalization.Get("update_conflict_stash_title"),
+                SkillsLocalization.Get("update_conflict_stash_body_fmt", repo, FormatEntries(result?.Entries, result?.EntryCount ?? 0)),
+                SkillsLocalization.Get("update_conflict_stash_continue"),
+                SkillsLocalization.Get("dialog_cancel"));
+        }
+
+        /// <summary>
+        /// Asks before overwriting conflicting files in a Track B archive update (non-conflicting edits are preserved).
+        /// </summary>
+        internal static bool ConfirmArchiveConflictOverwrite(string packageDir, IReadOnlyList<string> conflicts, int count)
+        {
+            return EditorUtility.DisplayDialog(
+                SkillsLocalization.Get("update_archive_conflict_title"),
+                SkillsLocalization.Get("update_archive_conflict_body_fmt", packageDir, FormatEntries(conflicts, count)),
+                SkillsLocalization.Get("update_vendored_overwrite_continue"),
                 SkillsLocalization.Get("dialog_cancel"));
         }
 

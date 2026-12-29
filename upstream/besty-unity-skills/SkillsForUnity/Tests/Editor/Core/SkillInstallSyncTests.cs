@@ -43,6 +43,42 @@ namespace UnitySkills.Tests.Core
             }
         }
 
+        [Test]
+        public void ManualUpdate_DetectsTemplateDriftAtSameVersion_WithoutCountingLocalExtras()
+        {
+            string path = Path.Combine(_tempRoot, "unity-skills");
+            SkillInstaller.InstallSkill(path, "Test", "Codex");
+            File.WriteAllText(Path.Combine(path, "local.md"), "local");
+            Assert.That(SkillInstaller.TemplateDiffers(path), Is.False);
+
+            File.Delete(Path.Combine(_tempRoot, "unity-skills-eval", "SKILL.md"));
+            Assert.That(SkillInstaller.TemplateDiffers(path), Is.True);
+            Assert.That(SkillInstaller.TemplateDiffers(path, withEvalSkill: false), Is.False);
+
+            File.AppendAllText(Path.Combine(path, "SKILL.md"), "changed");
+            Assert.That(SkillInstaller.TemplateDiffers(path, withEvalSkill: false), Is.True);
+            SkillInstaller.InstallSkill(path, "Test", "Codex");
+            Assert.That(SkillInstaller.TemplateDiffers(path), Is.False);
+            Assert.That(File.ReadAllText(Path.Combine(path, "local.md")), Is.EqualTo("local"));
+        }
+
+        [Test]
+        public void LegacyCodexCheck_OnlyMatchesTheNamedSkillEntry()
+        {
+            string oldPath = Path.Combine(_tempRoot, ".codex", "skills", "unity-skills");
+            Directory.CreateDirectory(oldPath);
+            Assert.That(SkillInstaller.HasLegacyCodexSkill(_tempRoot), Is.False);
+            File.WriteAllText(Path.Combine(oldPath, "SKILL.md"), "old");
+            Assert.That(SkillInstaller.HasLegacyCodexSkill(_tempRoot), Is.True);
+
+            string projRoot = Path.Combine(_tempRoot, "proj");
+            string projLegacy = Path.Combine(projRoot, ".codex", "skills", "unity-skills");
+            Directory.CreateDirectory(projLegacy);
+            Assert.That(SkillInstaller.HasLegacyCodexSkill(Path.Combine(_tempRoot, "empty_home"), projRoot), Is.False);
+            File.WriteAllText(Path.Combine(projLegacy, "SKILL.md"), "old-project");
+            Assert.That(SkillInstaller.HasLegacyCodexSkill(Path.Combine(_tempRoot, "empty_home"), projRoot), Is.True);
+        }
+
         // ===== Version gate =====
 
         [Test]
@@ -278,6 +314,88 @@ namespace UnitySkills.Tests.Core
         }
 
         [Test]
+        public void CompareInstalledCopy_TracksTheWorkbenchTemplateRevision()
+        {
+            var path = Path.Combine(_tempRoot, "workbench");
+            Assert.That(SkillInstaller.InstallCustom(path, "TestAgent").success, Is.True);
+            SkillInstaller.InstalledVersionState State() => SkillInstaller.CompareInstalledCopy(SkillsLogger.Version, path);
+            Assert.That(State(), Is.EqualTo(SkillInstaller.InstalledVersionState.Current));
+
+            var revision = Path.Combine(path, "workbench-revision.txt");
+            File.WriteAllText(revision, "another revision");
+            Assert.That(State(), Is.EqualTo(SkillInstaller.InstalledVersionState.Older));
+
+            // A Workbench copy from before revisions existed is recognised by its layout, an upstream copy is not.
+            File.Delete(revision);
+            var upstreamIndexes = new[] { "SKILL.md", "INDEX.md" }.Select(name => Path.Combine(path, "skills", name)).ToArray();
+            foreach (var index in upstreamIndexes) File.Delete(index);
+            Assert.That(State(), Is.EqualTo(SkillInstaller.InstalledVersionState.Older));
+            foreach (var index in upstreamIndexes)
+            {
+                File.WriteAllText(index, "upstream index");
+                Assert.That(State(), Is.EqualTo(SkillInstaller.InstalledVersionState.Current), index);
+                File.Delete(index);
+            }
+        }
+
+        [Test]
+        public void ZipTemplate_LeavesNoTemporaryFolderBehind()
+        {
+            string[] Extracted() => Directory.GetDirectories(Path.GetTempPath(), "us-*");
+            var before = Extracted();
+            var path = Path.Combine(_tempRoot, "skills", "unity-skills");
+
+            Assert.That(SkillInstaller.InstallSkill(path, "Test", "Codex").success, Is.True);
+            Assert.That(SkillInstaller.TemplateDiffers(path), Is.False);
+            File.AppendAllText(Path.Combine(path, "SKILL.md"), "changed");
+            Assert.That(SkillInstaller.TemplateDiffers(path), Is.True);
+            Assert.That(SkillInstaller.UninstallSkill(path, "Test").success, Is.True);
+
+            Assert.That(Extracted(), Is.SubsetOf(before));
+        }
+
+        [Test]
+        public void AntigravityGlobalStatusAndVersion_LegacyMigratesWithoutDowngradingNewerCopy()
+        {
+            var target = Path.Combine(_tempRoot, "new", "unity-skills");
+            var legacy = Path.Combine(_tempRoot, "legacy", "unity-skills");
+            Assert.That(SkillInstaller.InstallCustom(target, "TestAgent").success, Is.True);
+            Assert.That(SkillInstaller.InstallCustom(legacy, "TestAgent").success, Is.True);
+
+            Assert.That(SkillInstaller.IsAntigravityGlobalInstalledAt(target, legacy), Is.True);
+            Assert.That(SkillInstaller.ReadAntigravityGlobalInstalledVersionAt(target, legacy), Is.Null,
+                "A current canonical copy must still be refreshed when legacy cleanup is pending.");
+
+            File.WriteAllText(Path.Combine(target, "scripts", "agent_config.json"),
+                "{\"agentId\": \"TestAgent\", \"version\": \"99.0.0\"}");
+            Assert.That(SkillInstaller.ReadAntigravityGlobalInstalledVersionAt(target, legacy), Is.Null,
+                "A newer canonical copy must still enter the migration path, which cleans legacy without reinstalling.");
+
+            Directory.Delete(target, true);
+            Assert.That(SkillInstaller.IsAntigravityGlobalInstalledAt(target, legacy), Is.True,
+                "A legacy-only install must remain visible to the panel and auto-sync.");
+            Assert.That(SkillInstaller.ReadAntigravityGlobalInstalledVersionAt(target, legacy), Is.Null);
+        }
+
+        [Test]
+        public void AntigravityGlobalStatusAndVersion_NewOnlyUsesNormalInstallRules()
+        {
+            var target = Path.Combine(_tempRoot, "new", "unity-skills");
+            var legacy = Path.Combine(_tempRoot, "legacy", "unity-skills");
+            Assert.That(SkillInstaller.IsAntigravityGlobalInstalledAt(target, legacy), Is.False);
+            Assert.That(SkillInstaller.ReadAntigravityGlobalInstalledVersionAt(target, legacy), Is.Null);
+
+            Assert.That(SkillInstaller.InstallCustom(target, "TestAgent").success, Is.True);
+            Assert.That(SkillInstaller.IsAntigravityGlobalInstalledAt(target, legacy), Is.True);
+            Assert.That(SkillInstaller.ReadAntigravityGlobalInstalledVersionAt(target, legacy),
+                Is.EqualTo(SkillsLogger.Version));
+
+            File.WriteAllText(Path.Combine(target, "scripts", "agent_config.json"),
+                "{\"agentId\": \"TestAgent\", \"version\": \"99.0.0\"}");
+            Assert.That(SkillInstaller.ReadAntigravityGlobalInstalledVersionAt(target, legacy), Is.EqualTo("99.0.0"));
+        }
+
+        [Test]
         public void SyncTargets_SkipsTargetWithNewerInstalledVersion()
         {
             var path = Path.Combine(_tempRoot, "newer");
@@ -352,6 +470,55 @@ namespace UnitySkills.Tests.Core
             Assert.That(report.Updated, Is.EqualTo(new[] { "Older", "Unknown" }));
             Assert.That(report.SkippedNewer, Is.Empty);
             Assert.That(report.SkippedUpToDate, Is.EqualTo(0));
+        }
+
+        [Test]
+        public void IsExternallyManaged_DistinguishesNpxCopiesFromPanelAndLegacyCopies()
+        {
+            string npxCopy = Path.Combine(_tempRoot, "npx-copy");
+            Directory.CreateDirectory(Path.Combine(npxCopy, "scripts"));
+            File.WriteAllText(Path.Combine(npxCopy, "SKILL.md"), "---\nname: unity-skills\n---\n");
+            File.WriteAllText(Path.Combine(npxCopy, "scripts", "unity_skills.py"), "__version__ = \"0.0.1\"\n");
+
+            Assert.That(SkillInstaller.IsExternallyManaged(npxCopy), Is.True,
+                "A full template copy without install_manifest.json or agent_config.json comes from an external installer such as npx skills.");
+
+            // Legacy 2.9.x panel installs carried agent_config.json without install_manifest.json.
+            File.WriteAllText(Path.Combine(npxCopy, "scripts", "agent_config.json"), "{\"agentId\":\"ClaudeCode\"}");
+            Assert.That(SkillInstaller.IsExternallyManaged(npxCopy), Is.False,
+                "Legacy 2.9.x panel copies carrying agent_config.json must stay panel-managed.");
+
+            // Current panel installs carry both install_manifest.json and agent_config.json.
+            string panelCopy = Path.Combine(_tempRoot, "panel-copy");
+            Assert.That(SkillInstaller.InstallCustom(panelCopy, "TestAgent").success, Is.True);
+            Assert.That(SkillInstaller.IsExternallyManaged(panelCopy), Is.False);
+        }
+
+        [Test]
+        public void SyncTargets_SkipsExternallyManagedTargetWithoutOverwriting()
+        {
+            string npxCopy = Path.Combine(_tempRoot, "npx-managed");
+            Directory.CreateDirectory(Path.Combine(npxCopy, "scripts"));
+            File.WriteAllText(Path.Combine(npxCopy, "SKILL.md"), "npx original");
+            File.WriteAllText(Path.Combine(npxCopy, "scripts", "unity_skills.py"), "__version__ = \"0.0.1\"\n");
+            bool installCalled = false;
+
+            var report = SkillInstallSyncService.SyncTargets(new[]
+            {
+                new SkillInstaller.InstallTarget
+                {
+                    DisplayName = "Claude Code (Global)",
+                    Path = npxCopy,
+                    IsInstalled = () => File.Exists(Path.Combine(npxCopy, "SKILL.md")),
+                    InstalledVersion = () => SkillInstaller.ReadInstalledVersion(npxCopy),
+                    Install = () => { installCalled = true; return (true, npxCopy); }
+                }
+            });
+
+            Assert.That(installCalled, Is.False, "Auto-sync must never overwrite externally managed copies.");
+            Assert.That(report.Updated, Is.Empty);
+            Assert.That(report.SkippedExternal, Is.EqualTo(new[] { "Claude Code (Global)" }));
+            Assert.That(File.ReadAllText(Path.Combine(npxCopy, "SKILL.md")), Is.EqualTo("npx original"));
         }
 
         // ===== Installed targets only =====
@@ -434,6 +601,46 @@ namespace UnitySkills.Tests.Core
             Assert.That(File.ReadAllText(evalSkillMd), Does.Not.Contain("stale evaluation copy"));
         }
 
+        [TestCase(null)]
+        [TestCase("current")]
+        [TestCase("newer")]
+        public void SyncTargets_MigratesLegacyAntigravityGlobalInstall(string canonicalState)
+        {
+            var target = Path.Combine(_tempRoot, "new", "skills", SkillInstaller.SkillFolderName);
+            var legacy = Path.Combine(_tempRoot, "legacy", "skills", SkillInstaller.SkillFolderName);
+            var seed = SkillInstaller.InstallSkill(legacy, "Test", "TestAgent");
+            Assert.That(seed.success, Is.True, seed.message);
+            if (canonicalState != null)
+            {
+                Assert.That(SkillInstaller.InstallSkill(target, "Test", "TestAgent").success, Is.True);
+                if (canonicalState == "newer")
+                    File.WriteAllText(Path.Combine(target, "scripts", "agent_config.json"),
+                        "{\"agentId\": \"TestAgent\", \"version\": \"99.0.0\"}");
+            }
+            var installTarget = new SkillInstaller.InstallTarget
+            {
+                DisplayName = "Antigravity (Global)",
+                Path = target,
+                IsInstalled = () => SkillInstaller.IsAntigravityGlobalInstalledAt(target, legacy),
+                InstalledVersion = () => SkillInstaller.ReadAntigravityGlobalInstalledVersionAt(target, legacy),
+                Install = () => SkillInstaller.MigrateLegacyAntigravityGlobal(target, legacy,
+                    () => SkillInstaller.InstallSkill(target, "Test", "TestAgent"))
+            };
+
+            var report = SkillInstallSyncService.SyncTargets(new[] { installTarget });
+
+            Assert.That(report.Failed, Is.Empty);
+            Assert.That(report.Updated, Is.EqualTo(new[] { "Antigravity (Global)" }));
+            Assert.That(File.Exists(Path.Combine(target, "SKILL.md")), Is.True);
+            Assert.That(File.Exists(Path.Combine(legacy, "SKILL.md")), Is.False);
+            string targetEval = Path.Combine(Path.GetDirectoryName(target), SkillInstaller.EvalSkillFolderName, "SKILL.md");
+            string legacyEval = Path.Combine(Path.GetDirectoryName(legacy), SkillInstaller.EvalSkillFolderName, "SKILL.md");
+            Assert.That(File.Exists(targetEval), Is.True);
+            Assert.That(File.Exists(legacyEval), Is.False);
+            if (canonicalState == "newer")
+                Assert.That(SkillInstaller.ReadInstalledVersion(target), Is.EqualTo("99.0.0"));
+        }
+
         [Test]
         public void SyncTargets_DeduplicatesTargetsSharingOnePath()
         {
@@ -489,6 +696,35 @@ namespace UnitySkills.Tests.Core
         }
 
         // ===== Target table =====
+
+        [Test]
+        public void AntigravityGlobalPath_UsesOfficialSharedConfigDirectory()
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            Assert.That(SkillInstaller.AntigravityGlobalPath,
+                Is.EqualTo(Path.Combine(home, ".gemini", "config", "skills", "unity-skills")));
+            Assert.That(SkillInstaller.LegacyAntigravityGlobalPath,
+                Is.EqualTo(Path.Combine(home, ".gemini", "antigravity", "skills", "unity-skills")));
+        }
+
+        [Test]
+        public void CodexAndKimiCodePaths_FollowOfficialConventions()
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            Assert.That(SkillInstaller.CodexGlobalPath,
+                Is.EqualTo(Path.Combine(home, ".agents", "skills", "unity-skills")));
+            Assert.That(SkillInstaller.SharedAgentsProjectPath, Is.EqualTo(SkillInstaller.CodexProjectPath));
+            Assert.That(SkillInstaller.SharedAgentsGlobalPath, Is.EqualTo(SkillInstaller.CodexGlobalPath));
+            Assert.That(SkillInstaller.AntigravityProjectPath, Is.EqualTo(SkillInstaller.CodexProjectPath));
+            Assert.That(SkillInstaller.KimiCodeProjectPath,
+                Is.EqualTo(Path.Combine(UnityEngine.Application.dataPath, "..", ".kimi-code", "skills", "unity-skills")));
+            Assert.That(SkillInstaller.KimiCodeGlobalPath,
+                Is.EqualTo(Path.Combine(SkillInstaller.KimiCodeHome, "skills", "unity-skills")));
+            Assert.That(SkillInstaller.LegacyKimiCodeProjectPath,
+                Is.EqualTo(Path.Combine(UnityEngine.Application.dataPath, "..", ".kimi", "skills", "unity-skills")));
+            Assert.That(SkillInstaller.LegacyKimiCodeGlobalPath,
+                Is.EqualTo(Path.Combine(home, ".kimi", "skills", "unity-skills")));
+        }
 
         [Test]
         public void EnumerateTargets_CoversEveryToolAndScope()

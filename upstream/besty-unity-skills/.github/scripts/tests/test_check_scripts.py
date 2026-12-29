@@ -16,11 +16,11 @@ import unittest
 SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def run_script(name: str, repo: str) -> subprocess.CompletedProcess:
+def run_script(name: str, repo: str, *args: str) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run(
-        [sys.executable, "-B", os.path.join(SCRIPTS, name), repo],
+        [sys.executable, "-B", os.path.join(SCRIPTS, name), repo, *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -225,11 +225,152 @@ class FrontmatterCheckTests(unittest.TestCase):
             result = run_script("check_skill_frontmatter.py", repo)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_skill_md_under_skills_fails(self):
+        with tempfile.TemporaryDirectory() as repo:
+            write(repo, "SkillsForUnity/unity-skills~/SKILL.md", "---\nname: x\ndescription: short\n---\nbody\n")
+            write(repo, "SkillsForUnity/unity-skills~/skills/x/SKILL.md", "# x\n")
+            write(repo, "SkillsForUnity/unity-skills~/skills/y/deep/SKILL.md", "# y\n")
+            result = run_script("check_skill_frontmatter.py", repo)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("skills/x/SKILL.md", result.stdout)
+            self.assertIn("skills/y/deep/SKILL.md", result.stdout)
+
+    def test_module_and_index_names_pass(self):
+        with tempfile.TemporaryDirectory() as repo:
+            write(repo, "SkillsForUnity/unity-skills~/SKILL.md", "---\nname: x\ndescription: short\n---\nbody\n")
+            write(repo, "SkillsForUnity/unity-skills~/skills/INDEX.md", "# index\n")
+            write(repo, "SkillsForUnity/unity-skills~/skills/x/MODULE.md", "# x\n")
+            result = run_script("check_skill_frontmatter.py", repo)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_project_skill_docs_are_validated(self):
+        for root in (".claude", ".agents"):
+            with self.subTest(root=root), tempfile.TemporaryDirectory() as repo:
+                write(repo, "SkillsForUnity/unity-skills~/SKILL.md", "---\nname: x\ndescription: short\n---\nbody\n")
+                write(repo, f"{root}/skills/x/SKILL.md", "---\nname: x\ndescription: " + "d" * 1025 + "\n---\nbody\n")
+                result = run_script("check_skill_frontmatter.py", repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{root}/skills/x/SKILL.md", result.stdout)
+
+    def test_eval_skill_and_new_rules_are_validated(self):
+        with tempfile.TemporaryDirectory() as repo:
+            write(repo, "SkillsForUnity/unity-skills~/SKILL.md", "---\nname: unity-skills\ndescription: short\n---\nbody\n")
+            write(repo, "SkillsForUnity/unity-skills-eval~/SKILL.md", "---\nname: Bad_Name\ndescription: short\n---\nbody\n")
+            result = run_script("check_skill_frontmatter.py", repo)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Bad_Name", result.stdout)
+
+            write(repo, "SkillsForUnity/unity-skills-eval~/SKILL.md", "---\nname: unity-skills-eval\ndescription: short\n---\nbody\n")
+            write(repo, "SkillsForUnity/unity-skills-eval~/agents/openai.yaml", "policy:\n  allow_implicit_invocation: false\n")
+            result = run_script("check_skill_frontmatter.py", repo)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            write(repo, "SkillsForUnity/unity-skills~/SKILL.md", "---\nname: unity-skills\ndescription: short\ncompatibility: " + "c" * 501 + "\n---\nbody\n")
+            self.assertNotEqual(run_script("check_skill_frontmatter.py", repo).returncode, 0)
+
+    def test_skills_sh_config_validates_paths_and_enforces_internal_metadata(self):
+        with tempfile.TemporaryDirectory() as repo:
+            write(repo, "skills.sh.json", json.dumps({"paths": ["./SkillsForUnity"]}) + "\n")
+            write(repo, "SkillsForUnity/unity-skills~/SKILL.md", "---\nname: unity-skills\ndescription: short\n---\nbody\n")
+            write(repo, "SkillsForUnity/unity-skills-eval~/SKILL.md", "---\nname: unity-skills-eval\ndescription: short\n---\nbody\n")
+            write(repo, ".claude/skills/skillcheck/SKILL.md", "---\nname: skillcheck\ndescription: short\n---\nbody\n")
+            missing_internal = run_script("check_skill_frontmatter.py", repo)
+            self.assertNotEqual(missing_internal.returncode, 0)
+            self.assertIn("metadata.internal: true", missing_internal.stdout)
+
+            write(repo, "SkillsForUnity/unity-skills-eval~/SKILL.md",
+                  "---\nname: unity-skills-eval\ndescription: short\nmetadata:\n  internal: true\n---\nbody\n")
+            write(repo, ".claude/skills/skillcheck/SKILL.md",
+                  "---\nname: skillcheck\ndescription: short\nmetadata:\n  internal: true\n---\nbody\n")
+            ok = run_script("check_skill_frontmatter.py", repo)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+            write(repo, "skills.sh.json", json.dumps({"paths": ["SkillsForUnity"]}) + "\n")
+            bad_path = run_script("check_skill_frontmatter.py", repo)
+            self.assertNotEqual(bad_path.returncode, 0)
+            self.assertIn("skills.sh.json", bad_path.stdout)
+
+
+class ProjectSkillSyncTests(unittest.TestCase):
+    NAMES = ("skillcheck", "metacheck", "updateversion", "release")
+
+    @classmethod
+    def write_sources(cls, repo: str) -> None:
+        for name in cls.NAMES:
+            write(repo, f".claude/skills/{name}/SKILL.md",
+                  f"---\nname: {name}\ndescription: Test {name}\nargument-hint: \"[--fix]\"\n"
+                  "allowed-tools: Bash(git status:*), Read\n---\n\n"
+                  f"# {name}\n\nBody for {name}.\n")
+
+    @classmethod
+    def generate(cls, repo: str) -> None:
+        cls.write_sources(repo)
+        result = run_script("sync_project_skills.py", repo, "--write")
+        if result.returncode != 0:
+            raise AssertionError(result.stdout + result.stderr)
+
+    def test_write_generates_minimal_frontmatter_and_check_passes(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self.write_sources(repo)
+            result = run_script("sync_project_skills.py", repo, "--write")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for name in self.NAMES:
+                with open(os.path.join(repo, ".agents", "skills", name, "SKILL.md"), encoding="utf-8") as handle:
+                    content = handle.read()
+                self.assertIn(f"name: {name}\ndescription: Test {name}", content)
+                self.assertIn(f"# {name}\n\nBody for {name}.", content)
+                self.assertNotIn("argument-hint", content)
+                self.assertNotIn("allowed-tools", content)
+            result = run_script("sync_project_skills.py", repo)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_missing_sources_fail(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self.assertNotEqual(run_script("sync_project_skills.py", repo).returncode, 0)
+
+    def test_missing_mirror_fails(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self.generate(repo)
+            os.remove(os.path.join(repo, ".agents", "skills", "release", "SKILL.md"))
+            result = run_script("sync_project_skills.py", repo)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(".agents/skills/release/SKILL.md", result.stderr)
+
+    def test_body_drift_fails(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self.generate(repo)
+            with open(os.path.join(repo, ".agents", "skills", "metacheck", "SKILL.md"), "a", encoding="utf-8") as handle:
+                handle.write("drift\n")
+            result = run_script("sync_project_skills.py", repo)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("stale mirror", result.stderr)
+
+    def test_invalid_source_frontmatter_fails(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self.write_sources(repo)
+            write(repo, ".claude/skills/skillcheck/SKILL.md", "---\nname: skillcheck\n---\nbody\n")
+            result = run_script("sync_project_skills.py", repo, "--write")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("description", result.stderr)
+
+    def test_write_preserves_internal_metadata_in_mirrors(self):
+        with tempfile.TemporaryDirectory() as repo:
+            for name in self.NAMES:
+                write(repo, f".claude/skills/{name}/SKILL.md",
+                      f"---\nname: {name}\ndescription: Test {name}\nmetadata:\n  internal: true\n---\n\n# {name}\n")
+            result = run_script("sync_project_skills.py", repo, "--write")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for name in self.NAMES:
+                with open(os.path.join(repo, ".agents", "skills", name, "SKILL.md"), encoding="utf-8") as handle:
+                    content = handle.read()
+                self.assertIn("metadata:\n  internal: true\n", content)
+            self.assertEqual(run_script("sync_project_skills.py", repo).returncode, 0)
+
 
 class ProjectVersionCheckTests(unittest.TestCase):
     @staticmethod
     def anchors(repo: str, versions: dict) -> None:
-        write(repo, "SkillsForUnity/Editor/Skills/SkillsLogger.cs",
+        write(repo, "SkillsForUnity/Editor/Skills/Core/SkillsLogger.cs",
               f'    public const string Version = "{versions["logger"]}";\n')
         write(repo, "SkillsForUnity/package.json", json.dumps({"version": versions["package"]}))
         write(repo, "SkillsForUnity/unity-skills~/scripts/unity_skills.py", f'__version__ = "{versions["python"]}"\n')

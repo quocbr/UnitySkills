@@ -18,7 +18,7 @@ namespace UnitySkills.Tests.Core
         [SetUp]
         public void SetUp()
         {
-            // The batch steps here call write-class skills (including gameobject_delete, which never gets through under semi). Force Bypass so the mode gate doesn't silently turn
+            // The batch steps here call write-class skills (including gameobject:delete, which never gets through under semi). Force Bypass so the mode gate doesn't silently turn
             // a step into a MODE_FORBIDDEN no-op -- otherwise the diff assertion would only fail
             // when the persisted EditorPref mode happens to be auto/semi (e.g. on a fresh CI environment).
             _savedMode = SkillsModeManager.CurrentMode;
@@ -344,7 +344,7 @@ namespace UnitySkills.Tests.Core
                 var err = SkillTelemetryService.SanitizeError("could not open " + home + "/Art/hero.png");
                 var target = SkillTelemetryService.SanitizeTarget(new JObject { ["path"] = home + "/Art/hero.png" }.ToString());
 
-                SkillTelemetryService.Record("telemetry_detail_probe", "tests", "execute", false, "SKILL_ERROR", 2, error: err, target: target);
+                SkillTelemetryService.RecordAction("telemetry_detail_probe", "set", "tests", "execute", false, "SKILL_ERROR", 2, error: err, target: target);
                 SkillTelemetryService.Record("telemetry_detail_ok_probe", "tests", "execute", true, null, 2, error: err, target: target);
                 SkillTelemetryService.FlushSync();
 
@@ -352,6 +352,8 @@ namespace UnitySkills.Tests.Core
                 var succeeded = ReadLastTelemetryLine("telemetry_detail_ok_probe");
 
                 Assert.That(failed["errorCode"]?.ToString(), Is.EqualTo("SKILL_ERROR"));
+                Assert.That((string)failed["action"], Is.EqualTo("set"));
+                Assert.That(succeeded["action"], Is.Null);
                 Assert.That(failed["err"]?.ToString(), Does.StartWith("could not open ~/Art/hero.png"));
                 Assert.That(failed["err"]?.ToString(), Does.Not.Contain(home));
                 Assert.That(failed["target"]?.ToString(), Does.Not.Contain(home));
@@ -374,7 +376,7 @@ namespace UnitySkills.Tests.Core
             try
             {
                 // An old failure, written straight into the log so it lies outside the 1h window.
-                const string oldLine = "{\"ts\":\"2020-01-01T00:00:00.000Z\",\"skill\":\"telemetry_old_failure_probe\",\"agent\":\"tests\",\"mode\":\"execute\",\"ok\":false,\"errorCode\":\"SKILL_ERROR\",\"err\":\"old failure\",\"target\":\"x=1\",\"ms\":1}";
+                const string oldLine = "{\"ts\":\"2020-01-01T00:00:00.000Z\",\"skill\":\"telemetry_old_failure_probe\",\"action\":\"get\",\"agent\":\"tests\",\"mode\":\"execute\",\"ok\":false,\"errorCode\":\"SKILL_ERROR\",\"err\":\"old failure\",\"target\":\"x=1\",\"ms\":1}";
                 File.AppendAllText(SkillTelemetryService.GetLogPath(), oldLine + "\n");
                 SkillTelemetryService.Record("telemetry_recent_failure_probe", "tests", "execute", false, "SKILL_ERROR", 2, error: "recent failure", target: "y=2");
                 SkillTelemetryService.FlushSync();
@@ -384,6 +386,7 @@ namespace UnitySkills.Tests.Core
 
                 var kept = ReadLastTelemetryLine("telemetry_old_failure_probe");
                 Assert.That(kept, Is.Not.Null);
+                Assert.That((string)kept["action"], Is.EqualTo("get"));
                 Assert.That(kept["err"]?.ToString(), Is.EqualTo("old failure"));
                 Assert.That(kept["target"]?.ToString(), Is.EqualTo("x=1"));
                 Assert.That(ReadLastTelemetryLine("telemetry_recent_failure_probe"), Is.Null);
@@ -470,8 +473,8 @@ namespace UnitySkills.Tests.Core
         public void BatchDiff_CreateThenModify_ReportsOnlyFinalAddedObject()
         {
             var steps = JArray.Parse(@"[
-                { 'skill':'gameobject_create', 'args':{ 'name':'BatchDiffCreated' } },
-                { 'skill':'gameobject_set_transform', 'args':{ 'name':'BatchDiffCreated', 'posX':4 } }
+                { 'skill':'gameobject', 'args':{ 'action':'create', 'name':'BatchDiffCreated' } },
+                { 'skill':'gameobject', 'args':{ 'action':'set_transform', 'name':'BatchDiffCreated', 'posX':4 } }
             ]");
 
             var response = SkillsHttpServer.ExecuteBatchCore(steps, null, false, false, false, "tests", true);
@@ -490,8 +493,8 @@ namespace UnitySkills.Tests.Core
             target.transform.position = Vector3.zero;
             GameObjectFinder.InvalidateCache();
             var steps = JArray.Parse(@"[
-                { 'skill':'gameobject_set_transform', 'args':{ 'name':'BatchDiffExisting', 'posX':2 } },
-                { 'skill':'gameobject_set_transform', 'args':{ 'name':'BatchDiffExisting', 'posX':7 } }
+                { 'skill':'gameobject', 'args':{ 'action':'set_transform', 'name':'BatchDiffExisting', 'posX':2 } },
+                { 'skill':'gameobject', 'args':{ 'action':'set_transform', 'name':'BatchDiffExisting', 'posX':7 } }
             ]");
 
             var response = SkillsHttpServer.ExecuteBatchCore(steps, null, false, false, false, "tests", true);
@@ -505,7 +508,7 @@ namespace UnitySkills.Tests.Core
         [Test]
         public void BatchDiff_ReadOnlyBatch_ReturnsNote()
         {
-            var steps = JArray.Parse("[{ 'skill':'editor_get_state', 'args':{} }]");
+            var steps = JArray.Parse("[{ 'skill':'editor', 'args':{'action':'get_state'} }]");
             var response = SkillsHttpServer.ExecuteBatchCore(steps, null, false, false, false, "tests", true);
             StringAssert.Contains("read-only", response["sceneDiff"]?["note"]?.ToString());
         }
@@ -515,7 +518,7 @@ namespace UnitySkills.Tests.Core
         {
             new GameObject("BatchDiffDeleted");
             GameObjectFinder.InvalidateCache();
-            var steps = JArray.Parse("[{ 'skill':'gameobject_delete', 'args':{ 'name':'BatchDiffDeleted' } }]");
+            var steps = JArray.Parse("[{ 'skill':'gameobject', 'args':{ 'action':'delete', 'name':'BatchDiffDeleted' } }]");
 
             var response = SkillsHttpServer.ExecuteBatchCore(steps, null, false, false, false, "tests", true);
             var diff = (JObject)response["sceneDiff"];
@@ -531,7 +534,7 @@ namespace UnitySkills.Tests.Core
             var target = new GameObject("BatchDiffPartial");
             GameObjectFinder.InvalidateCache();
             var steps = JArray.Parse(@"[
-                { 'skill':'gameobject_set_transform', 'args':{ 'name':'BatchDiffPartial', 'posX':3 } },
+                { 'skill':'gameobject', 'args':{ 'action':'set_transform', 'name':'BatchDiffPartial', 'posX':3 } },
                 { 'skill':'skill_that_does_not_exist', 'args':{} }
             ]");
 
@@ -548,7 +551,7 @@ namespace UnitySkills.Tests.Core
             var target = new GameObject("BatchDiffRollback");
             GameObjectFinder.InvalidateCache();
             var steps = JArray.Parse(@"[
-                { 'skill':'gameobject_set_transform', 'args':{ 'name':'BatchDiffRollback', 'posX':9 } },
+                { 'skill':'gameobject', 'args':{ 'action':'set_transform', 'name':'BatchDiffRollback', 'posX':9 } },
                 { 'skill':'skill_that_does_not_exist', 'args':{} }
             ]");
 
@@ -564,8 +567,8 @@ namespace UnitySkills.Tests.Core
         public void BatchDiff_ResolvedRefTarget_IsAggregated()
         {
             var steps = JArray.Parse(@"[
-                { 'skill':'gameobject_create', 'args':{ 'name':'BatchDiffRef' } },
-                { 'skill':'gameobject_set_transform', 'args':{
+                { 'skill':'gameobject', 'args':{ 'action':'create', 'name':'BatchDiffRef' } },
+                { 'skill':'gameobject', 'args':{ 'action':'set_transform',
                     'entityId':{ '$ref':'$0.entityId' }, 'posX':6
                 } }
             ]");
@@ -663,10 +666,10 @@ namespace UnitySkills.Tests.Core
         [Test]
         public void NewSkills_HaveExpectedRiskAndAsyncMetadata()
         {
-            Assert.That(SkillRouter.TryGetSkill("build_player", out var build), Is.True);
+            Assert.That(SkillRouter.TryResolvePermissionKey("project:build_player", out _, out var build), Is.True);
             Assert.That(build.RiskLevel, Is.EqualTo("high"));
             Assert.That(build.SupportsDryRun, Is.False);
-            Assert.That(SkillRouter.TryGetSkill("editor_play_capture", out var capture), Is.True);
+            Assert.That(SkillRouter.TryResolvePermissionKey("play_scenario:play_capture", out _, out var capture), Is.True);
             Assert.That(capture.MayEnterPlayMode, Is.True);
             Assert.That(capture.SupportsDryRun, Is.False);
         }

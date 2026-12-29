@@ -1,6 +1,6 @@
 # ProBuilder modeling reference
 
-Read when you need spatial design heuristics, furniture decomposition or extended modeling examples. The module [SKILL.md](../SKILL.md) keeps the routing and the skill summaries.
+Read when you need spatial design heuristics, furniture decomposition or extended modeling examples. The module [MODULE.md](../MODULE.md) keeps the routing and the skill summaries.
 
 Calls use the batch endpoint so several steps run in one request: `POST /skills/batch?expectProject=<project>` with `{"steps":[{"skill":"...","args":{...}}]}`.
 
@@ -10,11 +10,11 @@ Table top at 0.8 m height (1.2 x 0.6 m, 0.05 m thick), with four legs:
 
 ```json
 {"steps":[
- {"skill":"probuilder_create_shape","args":{"shape":"Cube","name":"TableTop","sizeX":1.2,"sizeY":0.05,"sizeZ":0.6,"y":0.775}},
- {"skill":"probuilder_create_shape","args":{"shape":"Cylinder","name":"Leg_0","sizeX":0.04,"sizeY":0.75,"sizeZ":0.04,"x":-0.5,"y":0.375,"z":-0.22}},
- {"skill":"probuilder_create_shape","args":{"shape":"Cylinder","name":"Leg_1","sizeX":0.04,"sizeY":0.75,"sizeZ":0.04,"x":0.5,"y":0.375,"z":-0.22}},
- {"skill":"probuilder_create_shape","args":{"shape":"Cylinder","name":"Leg_2","sizeX":0.04,"sizeY":0.75,"sizeZ":0.04,"x":-0.5,"y":0.375,"z":0.22}},
- {"skill":"probuilder_create_shape","args":{"shape":"Cylinder","name":"Leg_3","sizeX":0.04,"sizeY":0.75,"sizeZ":0.04,"x":0.5,"y":0.375,"z":0.22}}
+ {"skill":"probuilder","args":{"action":"create_shape","shape":"Cube","name":"TableTop","sizeX":1.2,"sizeY":0.05,"sizeZ":0.6,"y":0.775}},
+ {"skill":"probuilder","args":{"action":"create_shape","shape":"Cylinder","name":"Leg_0","sizeX":0.04,"sizeY":0.75,"sizeZ":0.04,"x":-0.5,"y":0.375,"z":-0.22}},
+ {"skill":"probuilder","args":{"action":"create_shape","shape":"Cylinder","name":"Leg_1","sizeX":0.04,"sizeY":0.75,"sizeZ":0.04,"x":0.5,"y":0.375,"z":-0.22}},
+ {"skill":"probuilder","args":{"action":"create_shape","shape":"Cylinder","name":"Leg_2","sizeX":0.04,"sizeY":0.75,"sizeZ":0.04,"x":-0.5,"y":0.375,"z":0.22}},
+ {"skill":"probuilder","args":{"action":"create_shape","shape":"Cylinder","name":"Leg_3","sizeX":0.04,"sizeY":0.75,"sizeZ":0.04,"x":0.5,"y":0.375,"z":0.22}}
 ]}
 ```
 
@@ -22,13 +22,13 @@ Ramp: create a Cube, read its topology, then lower the far edge:
 
 ```json
 {"steps":[
- {"skill":"probuilder_create_shape","args":{"shape":"Cube","name":"Ramp","sizeX":3,"sizeY":1,"sizeZ":5}},
- {"skill":"probuilder_get_vertices","args":{"name":"Ramp"}},
- {"skill":"probuilder_move_vertices","args":{"name":"Ramp","vertexIndexes":"4,5","deltaY":-0.8}}
+ {"skill":"probuilder","args":{"action":"create_shape","shape":"Cube","name":"Ramp","sizeX":3,"sizeY":1,"sizeZ":5}},
+ {"skill":"probuilder_mesh","args":{"action":"get_vertices","name":"Ramp"}},
+ {"skill":"probuilder_mesh","args":{"action":"move_vertices","name":"Ramp","vertexIndexes":"4,5","deltaY":-0.8}}
 ]}
 ```
 
-Call `probuilder_get_vertices` first to identify the topology before moving points; a batch cannot pick indices from its own read.
+Call `probuilder_mesh:get_vertices` first to identify the topology before moving points; a batch cannot pick indices from its own read.
 
 ## Spatial planning
 
@@ -92,8 +92,8 @@ Desk assembly under a parent:
 
 ```json
 {"steps":[
- {"skill":"gameobject_create","args":{"name":"Desk_0"}},
- {"skill":"probuilder_create_batch","args":{"defaultParent":"Desk_0","items":"[{\"shape\":\"Cube\",\"name\":\"Desk_0_Top\",\"sizeX\":1.2,\"sizeY\":0.04,\"sizeZ\":0.6,\"y\":0.73},{\"shape\":\"Cube\",\"name\":\"Desk_0_Leg_FL\",\"sizeX\":0.04,\"sizeY\":0.71,\"sizeZ\":0.04,\"x\":-0.55,\"y\":0.355,\"z\":0.25},{\"shape\":\"Cube\",\"name\":\"Desk_0_Leg_FR\",\"sizeX\":0.04,\"sizeY\":0.71,\"sizeZ\":0.04,\"x\":0.55,\"y\":0.355,\"z\":0.25},{\"shape\":\"Cube\",\"name\":\"Desk_0_Leg_BL\",\"sizeX\":0.04,\"sizeY\":0.71,\"sizeZ\":0.04,\"x\":-0.55,\"y\":0.355,\"z\":-0.25},{\"shape\":\"Cube\",\"name\":\"Desk_0_Leg_BR\",\"sizeX\":0.04,\"sizeY\":0.71,\"sizeZ\":0.04,\"x\":0.55,\"y\":0.355,\"z\":-0.25}]\"}}
+ {"skill":"gameobject","args":{"action":"create","name":"Desk_0"}},
+ {"skill":"probuilder","args":{"action":"create_batch","defaultParent":"Desk_0","items":"[{\"shape\":\"Cube\",\"name\":\"Desk_0_Top\",\"sizeX\":1.2,\"sizeY\":0.04,\"sizeZ\":0.6,\"y\":0.73},{\"shape\":\"Cube\",\"name\":\"Desk_0_Leg_FL\",\"sizeX\":0.04,\"sizeY\":0.71,\"sizeZ\":0.04,\"x\":-0.55,\"y\":0.355,\"z\":0.25},{\"shape\":\"Cube\",\"name\":\"Desk_0_Leg_FR\",\"sizeX\":0.04,\"sizeY\":0.71,\"sizeZ\":0.04,\"x\":0.55,\"y\":0.355,\"z\":0.25},{\"shape\":\"Cube\",\"name\":\"Desk_0_Leg_BL\",\"sizeX\":0.04,\"sizeY\":0.71,\"sizeZ\":0.04,\"x\":-0.55,\"y\":0.355,\"z\":-0.25},{\"shape\":\"Cube\",\"name\":\"Desk_0_Leg_BR\",\"sizeX\":0.04,\"sizeY\":0.71,\"sizeZ\":0.04,\"x\":0.55,\"y\":0.355,\"z\":-0.25}]\"}}
 ]}
 ```
 
@@ -110,7 +110,7 @@ Typical sizes:
 
 ## Detail rules
 
-- Use `probuilder_bevel_edges` only on chunky geometry; thin slabs bevel badly.
+- Use `probuilder_mesh:bevel_edges` only on chunky geometry; thin slabs bevel badly.
 - Use face extrusion for lips, trims and ledges.
 - Group multipart props under one parent for duplication and transforms.
 - Use quick prototype colours before committing to material assets.
@@ -128,4 +128,4 @@ Typical sizes:
 
 ## Mass production
 
-Build one detailed template, then duplicate it with `gameobject_duplicate`, rename each copy with `gameobject_rename` and place it with `gameobject_set_transform`, using the `entityId` returned by each step (`$ref` steps in one batch).
+Build one detailed template, then duplicate it with `gameobject` (`action:"duplicate"`), rename each copy with `gameobject` (`action:"rename"`) and place it with `gameobject` (`action:"set_transform"`), using the `entityId` returned by each step (`$ref` steps in one batch).

@@ -86,6 +86,17 @@ namespace UnitySkills.Tests.Core
             Assert.That(PackageManagerHelper.ClassifySpec(spec), Is.EqualTo(PackageManagerHelper.SelfInstallKind.Local));
         }
 
+        [TestCase("file:../com.besty.unity-skills-3.0.3.tgz")]
+        [TestCase("file:/tmp/pkg.tar.gz")]
+        [TestCase("ssh://git@github.com/Besty0728/Unity-Skills.git?path=/SkillsForUnity#v3.0.3")]
+        [TestCase("git@github.com:Besty0728/Unity-Skills.git?path=/SkillsForUnity")]
+        [TestCase("git://github.com/Besty0728/Unity-Skills.git")]
+        [TestCase("3.0.3")]
+        public void ClassifySpec_TarballsSshAndRegistrySpecsAreUnsupported(string spec)
+        {
+            Assert.That(PackageManagerHelper.ClassifySpec(spec), Is.EqualTo(PackageManagerHelper.SelfInstallKind.Unsupported));
+        }
+
         [Test]
         public void ValidateStagedPackage_AcceptsMatchingPackage()
         {
@@ -371,6 +382,9 @@ namespace UnitySkills.Tests.Core
                     "{\"version\":\"2.8.5\",\"mode\":\"git\",\"branch\":\"main\",\"from\":\"1a2b3c4\",\"to\":\"5d6e7f8\"}")),
                 Is.EqualTo("Self-update via local Git sync (main 1a2b3c4..5d6e7f8, 2.8.5) completed successfully."));
             Assert.That(LocalSelfUpdateService.DescribeDoneMarker(JObject.Parse(
+                    "{\"version\":\"3.0.4\",\"mode\":\"git\",\"branch\":\"main\",\"tag\":\"v3.0.4\",\"from\":\"1a2b3c4\",\"to\":\"5d6e7f8\"}")),
+                Is.EqualTo("Self-update via local Git sync (main 1a2b3c4..v3.0.4, 3.0.4) completed successfully."));
+            Assert.That(LocalSelfUpdateService.DescribeDoneMarker(JObject.Parse(
                     "{\"version\":\"2.9.0\",\"mode\":\"git\",\"tag\":\"v2.9.0\",\"from\":\"v2.8.4\",\"to\":\"5d6e7f8\"}")),
                 Is.EqualTo("Self-update via local Git sync (v2.8.4..v2.9.0, 2.9.0) completed successfully."));
             Assert.That(LocalSelfUpdateService.DescribeDoneMarker(JObject.Parse(
@@ -436,6 +450,12 @@ namespace UnitySkills.Tests.Core
             Assert.That(SelfUpdateFeedback.ModeHintKey(new LocalUpdateProbe { Track = LocalUpdateTrack.GitSync, Branch = "beta", HeadLabel = "beta" }, out var arg),
                 Is.EqualTo("update_mode_git_fmt"));
             Assert.That(arg, Is.EqualTo("beta"));
+            Assert.That(SelfUpdateFeedback.ModeHintKey(new LocalUpdateProbe { Track = LocalUpdateTrack.GitTag, Branch = "main", HeadLabel = "main" }, out arg),
+                Is.EqualTo("update_mode_git_tag_fmt"));
+            Assert.That(arg, Is.EqualTo("main"));
+            Assert.That(SelfUpdateFeedback.ModeHintKey(new LocalUpdateProbe { Track = LocalUpdateTrack.GitTag, HeadLabel = "v3.0.3" }, out arg),
+                Is.EqualTo("update_mode_git_tag_fmt"));
+            Assert.That(arg, Is.EqualTo("v3.0.3"));
             Assert.That(SelfUpdateFeedback.ModeHintKey(new LocalUpdateProbe
                     { Track = LocalUpdateTrack.Blocked, Blocker = LocalUpdateOutcome.DetachedHead, HeadLabel = "1a2b3c4" }, out arg),
                 Is.EqualTo("update_mode_git_fmt"));
@@ -447,6 +467,98 @@ namespace UnitySkills.Tests.Core
             Assert.That(SelfUpdateFeedback.DoneStatusKey(new LocalUpdateResult { BackupPath = "/p/previous" }, out arg),
                 Is.EqualTo("update_check_done_backup_fmt"));
             Assert.That(arg, Is.EqualTo("/p/previous"));
+        }
+
+        [Test]
+        public void BaseManifest_AndArchiveMigration_PreservesNonConflictingCustomEditsAndDetectsConflicts()
+        {
+            var pkg = Path.Combine(_tempDir, "pkg");
+            var staging = Path.Combine(_tempDir, "staging");
+            Directory.CreateDirectory(Path.Combine(pkg, "Editor"));
+            Directory.CreateDirectory(Path.Combine(pkg, "scripts"));
+            Directory.CreateDirectory(Path.Combine(staging, "Editor"));
+            Directory.CreateDirectory(Path.Combine(staging, "scripts"));
+
+            File.WriteAllText(Path.Combine(pkg, "package.json"), "{ \"version\": \"3.0.1\" }");
+            File.WriteAllText(Path.Combine(pkg, "Editor", "Untouched.cs"), "v1");
+            File.WriteAllText(Path.Combine(pkg, "Editor", "UserEditedOnly.cs"), "v1");
+            File.WriteAllText(Path.Combine(pkg, "Editor", "BothEdited.cs"), "v1");
+            File.WriteAllText(Path.Combine(pkg, "scripts", "unity_skills.py"), "print(1)\n");
+
+            var baseHashes = LocalSelfUpdateService.CollectFileHashes(pkg);
+            var manifestPath = Path.Combine(_tempDir, "Library", "selfupdate", "base_manifest.json");
+            LocalSelfUpdateService.WriteBaseManifest(pkg, "3.0.1", baseHashes, manifestPath);
+
+            // Simulate bytecode noise plus user customizations on top of 3.0.1.
+            Directory.CreateDirectory(Path.Combine(pkg, "scripts", "__pycache__"));
+            File.WriteAllText(Path.Combine(pkg, "scripts", "__pycache__", "unity_skills.cpython-312.pyc"), "bytecode");
+            File.WriteAllText(Path.Combine(pkg, ".DS_Store"), "finder");
+            File.WriteAllText(Path.Combine(pkg, "Editor", "UserCustom.cs"), "custom");
+            File.WriteAllText(Path.Combine(pkg, "Editor", "UserEditedOnly.cs"), "user-edit");
+            File.WriteAllText(Path.Combine(pkg, "Editor", "BothEdited.cs"), "user-conflict");
+
+            // Prepare next version (3.0.2) in staging: Untouched & BothEdited updated, UserEditedOnly unchanged.
+            File.WriteAllText(Path.Combine(staging, "package.json"), "{ \"version\": \"3.0.2\" }");
+            File.WriteAllText(Path.Combine(staging, "Editor", "Untouched.cs"), "v2");
+            File.WriteAllText(Path.Combine(staging, "Editor", "UserEditedOnly.cs"), "v1");
+            File.WriteAllText(Path.Combine(staging, "Editor", "BothEdited.cs"), "v2");
+            File.WriteAllText(Path.Combine(staging, "scripts", "unity_skills.py"), "print(1)\n");
+
+            var loadedBase = LocalSelfUpdateService.ReadBaseManifest(pkg, manifestPath);
+            Assert.That(loadedBase, Is.Not.Null);
+            var nextHashes = LocalSelfUpdateService.CollectFileHashes(staging);
+            var plan = LocalSelfUpdateService.PlanArchiveMigration(pkg, loadedBase, nextHashes);
+
+            Assert.That(plan.PreservedFiles, Is.EquivalentTo(new[] { "Editor/UserCustom.cs", "Editor/UserEditedOnly.cs" }));
+            Assert.That(plan.Conflicts, Is.EqualTo(new[] { "Editor/BothEdited.cs" }));
+
+            LocalSelfUpdateService.ApplyPreservedFiles(pkg, staging, plan.PreservedFiles);
+            Assert.That(File.ReadAllText(Path.Combine(staging, "Editor", "UserCustom.cs")), Is.EqualTo("custom"));
+            Assert.That(File.ReadAllText(Path.Combine(staging, "Editor", "UserEditedOnly.cs")), Is.EqualTo("user-edit"));
+            Assert.That(File.ReadAllText(Path.Combine(staging, "Editor", "Untouched.cs")), Is.EqualTo("v2"));
+            Assert.That(File.ReadAllText(Path.Combine(staging, "Editor", "BothEdited.cs")), Is.EqualTo("v2"));
+        }
+
+        [Test]
+        public void BaseManifest_UnmodifiedTreeWithBytecode_HasZeroPreservedAndZeroConflicts()
+        {
+            var pkg = Path.Combine(_tempDir, "pkg");
+            Directory.CreateDirectory(Path.Combine(pkg, "scripts"));
+            File.WriteAllText(Path.Combine(pkg, "package.json"), "{ \"version\": \"3.0.1\" }");
+            File.WriteAllText(Path.Combine(pkg, "scripts", "unity_skills.py"), "print(1)\n");
+            var baseHashes = LocalSelfUpdateService.CollectFileHashes(pkg);
+            var manifestPath = Path.Combine(_tempDir, "Library", "selfupdate", "base_manifest.json");
+            LocalSelfUpdateService.WriteBaseManifest(pkg, "3.0.1", baseHashes, manifestPath);
+
+            Directory.CreateDirectory(Path.Combine(pkg, "scripts", "__pycache__"));
+            File.WriteAllText(Path.Combine(pkg, "scripts", "__pycache__", "unity_skills.cpython-312.pyc"), "bytecode");
+            File.WriteAllText(Path.Combine(pkg, ".DS_Store"), "finder");
+
+            var plan = LocalSelfUpdateService.PlanArchiveMigration(
+                pkg,
+                LocalSelfUpdateService.ReadBaseManifest(pkg, manifestPath),
+                baseHashes);
+
+            Assert.That(plan.PreservedFiles, Is.Empty);
+            Assert.That(plan.Conflicts, Is.Empty);
+        }
+
+        [Test]
+        public void DescribeDoneMarker_IncludesStashNoticeWhenLegacySyncStashed()
+        {
+            var marker = new JObject
+            {
+                ["mode"] = "git",
+                ["version"] = "3.0.2",
+                ["from"] = "1111111",
+                ["to"] = "2222222",
+                ["branch"] = "main",
+                ["stashed"] = true
+            };
+
+            var text = LocalSelfUpdateService.DescribeDoneMarker(marker);
+            Assert.That(text, Does.Contain("git stash"));
+            Assert.That(text, Does.Contain("3.0.2"));
         }
 
         private string BackupDir => Path.Combine(_tempDir, "Library", "selfupdate", "previous");

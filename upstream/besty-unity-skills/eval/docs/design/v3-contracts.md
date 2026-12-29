@@ -36,7 +36,7 @@ SkillsForUnity/
       tasks/<ID>/prompt.en.md
   unity-skills~/
     scripts/unity_eval.py            # Agent 引导脚本，§1.4（安装器复制到各宿主的技能目录）
-    skills/evaluation/SKILL.md       # advisory 文档（WP13），name: unity-evaluation
+    skills/evaluation/MODULE.md      # advisory 文档（WP13），索引行见 skills/INDEX.md
 ```
 
 - `.github/scripts/check_meta_files.py:27-28` 要求 `SkillsForUnity/` 下所有 `.json` 都有 `.meta`，排除名单不含 `~` 目录；`scan_floor.py` 还与 git 已跟踪文件对比（草案事实 3）。WP13 必须让两者排除 `*~` 目录，否则 `Evaluation~/pack/manifest.json` 会让 CI 失败。当前 `SkillsForUnity` 的 `~` 目录里没有 `.json`（已核实），所以现状不触发。
@@ -459,14 +459,14 @@ pid_alive(pid):
 6. S6 按 §7.1 从磁盘读 (cursor0, cursorEnd]，证明 seq 连续，写 `attempts/<aid>/journal.jsonl`。等到 `now ≥ t1 + 1 s` 后读 telemetry：`Library/UnitySkillsTelemetry.jsonl` 与 `UnitySkillsTelemetry.1.jsonl`…`.3.jsonl`（`SkillTelemetryService.cs:35-37,527-531`；v1 只读主文件，`metrics.py:386-388`），按"主文件 → .1 → .2 → .3"顺序读、跨文件按整行去重，保留 `t0 < ts <= t1` 且 `agent != "UnitySkillsEval"` 的记录，写 `attempts/<aid>/telemetry.jsonl`。冻结的 journal 中有路径在 `Packages/com.besty.unity-skills/` 下（或等于该目录）的 `imported` 记录时，再求一次插件包树，记 `packageTree.atSubmit = {root, hash, newestMtimeNs, unchanged, absent}`：`unchanged` 要求 root、hash、newestMtimeNs 三者都与出题时相同，`absent` 是这些导入路径中当前已不在树里的那些；没有这类记录时为 null，不重新求 hash。冻结的 journal 中有 `source == "editor"`（或 agent 为 runner 自己，如 S3 的 `asset_refresh`）、路径（去掉 `.meta`）在 A 下的 `imported` 记录时，只对这些路径再求一次 hash，记 `assetTree.atSubmit = {checked, unchanged, changed}`：`unchanged` 是出题时已在 `atIssue` 里、文件与其 `.meta` 的字节都与出题时相同的路径（出题时没有 `.meta` 的，现在也必须没有），`changed` 是其余路径（最多列 200 条）；没有这类记录或 `atIssue` 为 null 时为 null。记 `env.atSubmit` 与 `evalTreeHash.atSubmit`。phase → `verifying`。
 7. S7 获取私有 verify（§5.9）；失败 → `pending_verification` 并返回。
 8. S8 构造 `VerifyContext` 与 `Scorecard(ASSERTIONS)`；调 `verify(ctx, card)`（只读 Probe，沿用 v1 `rest.py:121-126` 的只读守卫）。
-9. S9 dev 题且定义了 `SCENARIO`：确认未编译、不在 Play；调 `editor_run_scenario`（`EditorSkills.cs:21-28`）→ 用 `GET /jobs/{id}?wait=30` 轮询至终态（上限 `timeoutSeconds + 120 s`）→ 填 `ctx.scenario`；调 `verify_runtime(ctx, card)`。`cursorEnd` 之后的 journal 一律不读。
+9. S9 题目定义了 `SCENARIO`（ops 或 dev）：确认未编译、不在 Play；启动场景演练 → 用 `GET /jobs/{id}?wait=30` 轮询至终态（上限 `timeoutSeconds + 120 s`）→ 填 `ctx.scenario`；调 `verify_runtime(ctx, card)`。`cursorEnd` 之后的 journal 一律不读。
 10. S10 `card.finish()`；为未通过的断言取 `HINTS[id][lang]`；在 `finally` 中删除私有文件（§5.9）；分类（§2.9）；写 `result.json`；phase → `scored`。
 11. S11 teardown：`task.teardown(ctx)` → 恢复层碰撞 → 恢复 resting 场景（第一个场景 `scene_load(additive=false)`，其余按原顺序 `scene_load(additive=true)`，再 `scene_set_active(sceneName=<原活动场景路径去掉 .unity>)`；`SceneSkills.cs:48-62,338-352`）→ `asset_delete` run 目录（路径必须先通过归属校验）→ 确认已删除 → `wait_idle`。失败时等 5 s、`wait_idle` 后重试一次（同 v1 `runner.py:232-250`）。phase → `torn_down`。
 12. S12 计算 usage（§8）；追加 ledger；更新 session；若会话完成：写报告、对全部尝试重算 usage（§11 #23）、删除 IO 目录与空的 `Assets/__UnitySkillsEval`。
 
 **漂移键**（S6 比较 `env.atIssue` 与 `env.atSubmit`；沿用 v1 `env.py:19-21`，去掉 `pluginHash`、加 `pid`）：`version, instanceId, currentMode, tokenLevel, surfaceProfile, dryRunPolicy, summaryAutoTruncate, summaryPageSize, panelApprovalRequired, allowlistCount, pipelineType, pid`。`pid` 变化单独记 reason `editor_restarted`。
 
-**技能文档扫描**（check 与 start 的 `skillDocs`）：工程级 `.claude`、`.agents`、`.cursor`、`.opencode`、`.kimi-code` 下的 `skills/unity-skills`；全局 `~/.claude/skills`、`~/.gemini/antigravity/skills`、`~/.agents/skills`、`~/.cursor/skills`、`~/.config/opencode/skills`、`$KIMI_CODE_HOME`（缺省 `~/.kimi-code`）`/skills` 下的 `unity-skills`（`SkillInstaller.cs:19-47`）。版本取 `scripts/agent_config.json` 的 `version`（`SkillInstaller.cs:498`）；treeHash 用 v1 规则并排除 `scripts/agent_config.json`（其中有 `installedAt`）。版本与 pluginVersion 不同 → notice `SKILL_DOCS_OUTDATED`；一份都没有 → notice `SKILL_DOCS_MISSING`。
+**技能文档扫描**（check 与 start 的 `skillDocs`）：工程级 `.claude`、`.agents`、`.cursor`、`.opencode`、`.kimi-code` 下的 `skills/unity-skills`；全局 `~/.claude/skills`、`~/.gemini/config/skills`、legacy `~/.gemini/antigravity/skills`、`~/.agents/skills`、`~/.cursor/skills`、`~/.config/opencode/skills`、`$KIMI_CODE_HOME`（缺省 `~/.kimi-code`）`/skills` 下的 `unity-skills`（`SkillInstaller.cs:19-47`）。版本取 `scripts/agent_config.json` 的 `version`（`SkillInstaller.cs:498`）；treeHash 用 v1 规则并排除 `scripts/agent_config.json`（其中有 `installedAt`）。版本与 pluginVersion 不同 → notice `SKILL_DOCS_OUTDATED`；一份都没有 → notice `SKILL_DOCS_MISSING`。
 
 ### 2.9 分类（first match wins）
 
@@ -935,7 +935,7 @@ def allowed_change(ctx, rec):   # optional; lets scope and non-REST checks accep
     return False
 
 
-SCENARIO = None                 # optional (dev): dict, or callable(ctx) -> dict
+SCENARIO = None                 # optional: dict, or callable(ctx) -> dict
 HINTS = {"A1": {"zh-CN": "…", "en": "…"}}   # optional; only shown in the final report
 ```
 
@@ -1187,7 +1187,7 @@ If any command returns a non-empty problems list, pass each fix on to the user v
 - `agent` 的取值：`BeginRestExecution`（由 `SkillRouter.Execute.cs:52` 调用，处在 `SkillsHttpServer.Dispatch.cs:358` 与 `SkillsHttpServer.Batch.cs:287` 的 `BeginRequestContext` 范围内）读 `SkillsAuditLog.CaptureRequestContext()`（`SkillsAuditLog.cs:77`）。`Active` 时：`AgentIdIsExplicit` 为真用 `FallbackAgentId`；否则 `ClientProcessResolver.TryGetAgentId(RemotePort)` 命中就用它，不命中用 `FallbackAgentId`。不 `Active` 记 `"unknown"`。REST 深度从 0 变为 1 时设定窗口 agent；深度 > 0 时遇到不同的值改为 `"mixed"`；`EndRestExecution` 延迟一帧递减（`:83-93`），深度回到 0 时清空。
 - 防抖属性：`PendingPropertyChange`（`:41-45`）增加捕获时的 `Agent` 与 `IsPlaying`；`FlushPendingProperties`（`:374-396`）改为按 (Source, Agent, IsPlaying) 分组发布，条目取组的值。否则防抖延迟到 REST 深度归零之后才发布，归属会丢。
 - 另在 `EditorApplication.quitting` 时调用 `FlushPendingProperties`（现在只挂了 `beforeAssemblyReload`，`:72`）。
-- 文档：`skills/editor/SKILL.md:36,138-139` 写明磁盘历史（最多 11 段）与新字段；`retention` 仍指内存窗口。
+- 文档：`skills/editor/MODULE.md:36,138-139` 写明磁盘历史（最多 11 段）与新字段；`retention` 仍指内存窗口。
 
 示例：
 
@@ -1379,15 +1379,16 @@ private static void RegisterLifecycleFlush()
   - `eval/pack/private/<ID>.py`、`eval/pack/solutions/<ID>.py`；
   - `eval/cli.py` 与 WP12 的 selftest 驱动模块（WP12 在 `eval/cli.py` 中把清单写成常量 `GATE_INPUTS`）。
 - 门禁只为实际跑用例的插件构建作证（`selftest3`）：开跑前读 `/health` 的 `packageRoot`（Unity 解析出的插件包目录）与 `assembliesLoadedAtUtc`（本次 domain 加载程序集的时间）。`packageRoot` 必须是运行 selftest3 的这个检出的 `SkillsForUnity`，否则拒绝记录门禁（`--allow-other-package` 时照记，`buildIdentity: "override"`）；`packageRoot` 下任一 `.cs`/`.asmdef`（跳过以 `.` 开头或以 `~` 结尾的名字）比 `assembliesLoadedAtUtc` 新，说明编辑器还没编译它，也拒绝记录。每题记录门禁前用开跑时的加载时间再查一次源文件，运行中改过插件源码的题不记录，selftest3 以 2 退出。只跑部分用例（`--case`）或 `--no-gate` 时只打印警告。编辑器不报这两个字段（早于该版本的插件）时打印警告，条目记 `buildIdentity: "unavailable"`。`--task` 可重复给出，也可用逗号分隔，全部累加。
-- 插件 C# 不进 hash，靠 `pluginVersion` 进键：开发中途改插件不会自动让门禁失效，所以 `/release` 的 `check_eval_pack` 步骤必须对候选版本重跑门禁（草案 P7）。
-- 门禁记录 `eval/runs/selftest/gate.json`：`{"schema":1,"gates":{"<gateKey>":{"taskId","caseVersion","unityMajor","pluginVersion","pipeline","gateInputsHash","green":bool,"cases":int,"failing":[case],"recordedAt","buildIdentity":"verified"|"override"|"unavailable","packageRoot":string|null,"assembliesLoadedAtUtc":iso|null}}}`（后三项记录跑用例的插件构建，不进门禁键）。同一 (taskId, caseVersion, unityMajor, pluginVersion, pipeline) 下 `gateInputsHash` 变化时，新条目取代旧条目；其余条目保留。`gate3` 逐行打印 Unity 大版本与管线。
+- 普通门禁以 `pluginVersion` 区分插件版本。发布候选使用 `gate3 --candidate` 核验当前检出的 Unity 导入内容哈希。每次实际尝试的 `state.packageTree.atIssue` 必须指向编辑器加载的包，提交阶段如有重算也须一致。所有尝试的哈希和记录门禁时的包哈希须相同，成功条目才带 `packageTreeHash`。严格核验要求该字段和 `buildIdentity: "verified"`，普通核验仍可读旧条目。
+- 门禁记录 `eval/runs/selftest/gate.json`：`{"schema":1,"gates":{"<gateKey>":{"taskId","caseVersion","unityMajor","pluginVersion","pipeline","gateInputsHash","green":bool,"cases":int,"failing":[case],"recordedAt","buildIdentity":"verified"|"override"|"unavailable","packageRoot":string|null,"assembliesLoadedAtUtc":iso|null,"packageTreeHash"?:string}}}`（构建证据存放在条目上）。同一 (taskId, caseVersion, unityMajor, pluginVersion, pipeline) 下 `gateInputsHash` 变化时，新条目取代旧条目；其余条目保留。`gate3` 逐行打印 Unity 大版本与管线。
 - `gateKey` 只有一个实现：`eval/selftest3.py` 的 `gate_key(...)`（含 `pipeline`）。`usk_eval` 不提供门禁键，只提供 `environment.gate_inputs_hash`（默认布局下与 `selftest3.gate_inputs_hash` 结果相同，有测试守住）。发布检查（`check_eval_pack`）要核对门禁时用 `selftest3.gate_key`。
 
 **批量（`eval/cli.py suite3`，`eval/suite3.py`，WP16）**
-- slot 身份 = (suite, rep, taskId, host, model, effort)；不传 `--effort` 时不向宿主传推理强度，slot 记 `effort: "default"`，与显式强度是不同的 slot。默认逐题（strict）：每个 slot 一个 runner 会话、一个无头 Agent 会话；`--mode suite` 每个 (配置, rep) 一个 Agent 跑完整个选择。
+- slot 身份 = (suite, rep, taskId, host, model, effort)；支持 `--host claude|codex|agy`。不传 `--effort` 时不向宿主传推理强度，slot 记 `effort: "default"`，与显式强度是不同的 slot。`agy` 注册别名 `neon-low` / `neon-medium` / `neon-high` / `neon-xhigh`（映射 `gemini-4-neon-*`）并接受直接完整模型 ID；`--declared` 里的 `host` 因 runner schema 仅允许 `claude-code|codex|cursor|other` 写 `"other"`，`suite3` 自身的 `cohort.json` / `launch.json` / `ledger.jsonl` 仍记 `"agy"`。默认逐题（strict）：每个 slot 一个 runner 会话、一个无头 Agent 会话；`--mode suite` 每个 (配置, rep) 一个 Agent 跑完整个选择。
 - Agent 自己运行驱动给出的 start 命令（冻结文档副本里的 `scripts/unity_eval.py start --launcher batch --declared <沙箱内文件> --mode … --tasks …`，`declared` 各项 source 为 `batch`），然后照会话提示执行 next、做题、submit；驱动只在 Agent 之间等待编辑器空闲并读取 runner 状态。Agent 留下未提交的尝试由驱动 `submit --no-answer`（submittedBy driver）；验收挂起时重试一次，仍挂起则停止运行。
-- usage：Claude 取 stream-json（每行记录到达时间，用 §8.2 的同一读取器按 (t0, t1] 计），Codex 取转发观察器记录的响应（同样带时间），经 `usage --record` 写回；窗口内没有消息时保留 runner 自己按日志读到的 usage。
-- 宿主层核查沿用 v1（`harness/classify.py`）：进程组清理未确认、模型身份不符、usage 证据缺失、宿主错误、API 重试过多判 invalid；访问其他编辑器端口、访问评测路径（含 runner 状态目录 `Library/UnitySkills/eval` 与 runner 代码 `Evaluation~`）判 contaminated。这些只覆盖在批量账本 `eval/runs/suite3/<suite>/ledger.jsonl`，不改写 runner 的 result.json。
+- usage：Claude 取 stream-json（每行记录到达时间，用 §8.2 的同一读取器按 (t0, t1] 计），Codex 取转发观察器记录的响应（同样带时间），Antigravity（`agy`）取带到达时间戳的 `stream-json` `step_update` 增量 usage（按 `(conversation_id, step_index)` 去重、最后一条胜出，按 (t0, t1] 窗口汇总；实测验证 `input_tokens` 不含 `cache_read_tokens`、`output_tokens` 已含 `thinking_tokens`，`processed = input + output + cacheRead + cacheWrite`，全次启动级 usage 同时由 `result.usage` 与 `step_update` 之和交叉校验），三者均经 `usage --record` 写回（`agy` 写 `source: "stream"` 以兼容 runner 现有 `BATCH_USAGE_HOSTS`）；窗口内没有消息时保留 runner 自己按日志读到的 usage。
+- `agy` 宿主隔离与上下文注入：启动前在临时沙箱 `/tmp/eve-s/<token>/.agents/` 写入 `skills.json`、`plugins.json`、`rules.json`、`agents.json` 的 `exclude` 清单屏蔽宿主机全局 skill（`~/.gemini/config/skills`、`~/.gemini/antigravity/skills`、`~/.agents/skills`）、插件（`~/.gemini/config/plugins` 与 `agy plugin list --json`，连同插件自带 MCP/规则/hook 一并排除）、规则与自定义代理；通过会话级 `--settings`（不落盘）配 `disableSlashCommands: true` 及 `permissions.deny`（拦截 `mcp(*)` 与所有全局定制目录的 `read_file`），并对不可由 manifest 排除的入口（`~/.gemini/antigravity-cli/skills` 与 `~/.gemini/skills` 中的 UnitySkills/eval 冲突 skill、非空 `~/.gemini/{AGENTS,GEMINI}.md`、非禁用的全局 `mcp_config.json`）fail-closed 阻断，全程审计证据写入 `subject.isolation.json`（不改写用户 `~/.gemini/`）。`warm=True` 将 `WARM_PREFACE + 冻结 SKILL.md` 写入沙箱 `AGENTS.md`（校验 ≤ 24,000 字节上限），退出收集输出前清理这些 harness 写入文件。
+- 宿主层核查沿用 v1（`harness/classify.py`）：进程组清理未确认、模型身份不符（`agy` 校验 `init.model` 与请求模型一致）、usage 证据缺失、宿主错误、API 重试过多判 invalid；访问其他编辑器端口、访问评测/宿主定制路径（含 runner 状态目录 `Library/UnitySkills/eval`、runner 代码 `Evaluation~`，以及 `/.gemini/config/skills`、`/.gemini/antigravity/skills`、`/.gemini/antigravity-cli/skills`、`/.gemini/skills`、`/.gemini/config/plugins`、`/.agents/skills` 等）判 contaminated。这些只覆盖在批量账本 `eval/runs/suite3/<suite>/ledger.jsonl`，不改写 runner 的 result.json。
 - 队列（cohort）：首次运行把 pack id/version/manifestSha256、pluginVersion、unityVersion、pipeline、每题 gateInputsHash、配置、冻结文档 treeHash、宿主版本写入 `cohort.json`；之后同名 suite 的任一项不同即拒绝。所选题在当前 (Unity, pipeline, pluginVersion) 下的 gate3 条目必须为绿，`--force` 才放行。`--dry-run` 不访问编辑器、不启动 Agent，只列出全部 slot 及其状态。
 
 ## 10. 基线
@@ -1422,7 +1423,7 @@ private static void RegisterLifecycleFlush()
 17. 期望 instanceId 用 registry 条目自身的 `path`（Unity 视角）计算，先用 realpath 比对工程 —— v1 用本地 realpath 计算，经符号链接打开的工程会误报不匹配。
 18. surfaceProfile 必须是 full（阻断），dryRunPolicy、tokenLevel 不是参考值时只给 notice —— guide 等档位会隐藏写技能，题目无法完成；后两者只影响可比性。
 19. 新增维护者参数 `--private-dir DIR`；zip 条目放在根目录、以 manifest 的 `file` 命名 —— selftest 可以直接用仓库里的 `eval/pack/private`，不必拼 pack-dir。
-20. 静态 `verify` 在前，dev 的 SCENARIO 与 `verify_runtime` 在后；SCENARIO 可以是 dict 或 callable —— 遵循草案的冻结顺序；步骤常常要引用 handles 里的 instanceId。
+20. 静态 `verify` 在前，题目声明的 `SCENARIO` 与 `verify_runtime` 在后；`SCENARIO` 可以是 dict 或 callable；步骤可以引用 handles 里的对象标识。
 21. `answer_schema` 用 JSON Schema 子集加双语 `desc`，runner 自动加必填的 `declaredComplete`，`{schema}` 渲染用英文类型词 —— 两种语言共用一份结构，并能做非阻断校验。
 22. caseVersion 用 int（v1 是字符串 `"1"`） —— 便于比较和校验递增。
 23. usage 在 submit 时算一次，会话结束时对全部尝试重算，以 ledger 中最新的 `usage` 行为准；但重算结果 `tokens` 为 null 时不覆盖此前 `tokens` 非 null 的记录（Codex 旧 rollout 会被压缩成 `.jsonl.zst`，见 §8.6），只在该记录的 `errors` 里追加重算失败原因 —— 宿主日志可能滞后写入，也可能事后变得不可读。
